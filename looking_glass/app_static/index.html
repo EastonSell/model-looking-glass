@@ -9,17 +9,21 @@
   <link rel="icon" href="/favicon.svg" type="image/svg+xml">
   <link rel="stylesheet" href="/app.css">
   <link rel="stylesheet" href="/app_lens.css">
+  <link rel="stylesheet" href="/app_compare.css">
   <script src="/vendor/three-0.128.0.min.js" defer></script>
   <script src="/vendor/OrbitControls-0.128.0.js" defer></script>
   <script src="/app_scene.js" defer></script>
   <script src="/app_lens.js" defer></script>
   <script src="/app_field.js" defer></script>
+  <script src="/app_distill.js" defer></script>
+  <script src="/app_compare.js" defer></script>
+  <script src="/app_bridge.js" defer></script>
   <script src="/app.js" defer></script>
 </head>
 <body>
 <header class="topbar">
   <span class="local-note">MODEL LOOKING GLASS</span>
-  <div id="header-controls" class="header-controls"><span id="model-badge" class="status-text">No model loaded</span><details id="session-options" class="session-drawer"><summary id="session-summary">Model &amp; settings</summary>  <aside class="settings" aria-label="Model and capture settings">
+  <div id="header-controls" class="header-controls"><span id="adapter-badge" class="topbar-chip" hidden></span><button id="compare-toggle-btn" class="topbar-toggle" type="button" aria-pressed="false" title="Toggle Side-by-Side Comparison View">Compare</button><button id="bridge-toggle-btn" class="topbar-toggle" type="button" aria-pressed="false" title="Toggle Cross-Model Bridge Scorecards Workspace">Bridge</button><span id="model-badge" class="status-text">No model loaded</span><details id="session-options" class="session-drawer"><summary id="session-summary">Model &amp; settings</summary>  <aside class="settings" aria-label="Model and capture settings">
     <div class="section-heading"><h1>Model settings</h1></div>
     <p class="muted">Load a local model on CPU or NVIDIA GPU.</p>
     <section aria-labelledby="model-heading">
@@ -30,7 +34,7 @@
       <button id="browse-button" class="secondary" type="button" title="Browse / find models">Browse / find models</button>
       <p id="model-discovery-warning" class="hint" aria-live="polite" hidden></p>
       <label for="execution-mode">Mode for next load</label>
-      <select id="execution-mode"><option value="auto">Auto — Chat for Llama / GPT-2</option><option value="chat">Chat — no activation capture</option><option value="capture">Capture — inspect exact activations</option></select>
+      <select id="execution-mode"><option value="auto">Auto — Chat for Llama / Qwen / GPT-2</option><option value="chat">Chat — no activation capture</option><option value="capture">Capture — inspect exact activations</option></select>
       <p id="mode-reload-note" class="hint" role="status">Changing mode takes effect when you load the model again.</p>
       <label for="execution-device">Device for next load</label>
       <select id="execution-device" aria-describedby="device-choice-status"><option value="auto">Auto — prefer CUDA for supported families</option><option value="cpu">CPU</option></select>
@@ -75,8 +79,50 @@
 
       <details><summary>Model record</summary><div id="model-info" class="info-box" aria-live="polite">No model loaded.</div></details>
       <details><summary>Supported models and limitations</summary>
-      <p class="hint">Capture uses eager float32. Chat supports CUDA reduced precision and reports the loaded dtype; outputs can differ from float32. GPT-2, T5, DistilBERT masked language models, ViT image classifiers, and standard LlamaForCausalLM have CPU or single-CUDA execution paths. Auto prefers available CUDA. GPU use has been reported by the user; automated model checks ran on CPU, not GPU. Image preprocessing stays on CPU. Llama supports default or static Llama 3 RoPE only; dynamic, linear, YaRN, LongRoPE and partial rotary configurations remain unsupported. This is not support for Mistral, Qwen, multimodal descendants, quantized/GGUF checkpoints, multi-GPU sharding, or custom checkpoint code.</p>
+      <p class="hint">Capture uses eager execution (float32 or reduced precision where supported). Chat supports CUDA reduced precision and reports the loaded dtype; outputs can differ from float32. GPT-2, T5, DistilBERT masked language models, ViT image classifiers, standard LlamaForCausalLM, Qwen2, Qwen3, and Qwen2.5-VL (text decoder) have CPU or single-CUDA execution paths. Hook-safe safetensors LoRA adapters can be hot-swapped and compared side-by-side without mutating base weights. Auto prefers available CUDA. Quantized/GGUF checkpoints, multi-GPU sharding, and custom checkpoint code remain unsupported.</p>
       </details>
+      </details>
+    </section>
+    <section aria-labelledby="hf-research-heading"><details id="hf-research-options" class="options"><summary id="hf-research-heading">Hugging Face research &amp; presets</summary>
+      <div class="hf-status-bar"><span id="hf-vault-pill" class="mlg-pill">Vault HF_TOKEN: checking…</span><button id="hf-refresh-presets" class="quiet" type="button">Refresh presets</button></div>
+      <p id="hf-presets-status" class="hint" role="status" hidden></p>
+      <div class="hf-tabs" role="group" aria-label="Preset category">
+        <button id="hf-tab-models" type="button" aria-pressed="true">Models</button>
+        <button id="hf-tab-adapters" type="button" aria-pressed="false">LoRA Adapters</button>
+        <button id="hf-tab-datasets" type="button" aria-pressed="false">Datasets</button>
+      </div>
+      <div id="hf-preset-list" class="hf-preset-list"></div>
+      <div class="hf-fetch-box">
+        <label for="hf-custom-repo">Custom HF repository ID</label>
+        <input id="hf-custom-repo" type="text" autocomplete="off" spellcheck="false" placeholder="e.g. EastonS/qwen3-1.7b-conlang">
+        <div class="field-grid">
+          <div><label for="hf-custom-type">Repo type</label><select id="hf-custom-type"><option value="model">Model / LoRA</option><option value="dataset">Dataset</option></select></div>
+          <div><label for="hf-custom-subfolder">Subfolder</label><input id="hf-custom-subfolder" type="text" autocomplete="off" spellcheck="false" placeholder="Optional, e.g. lora-adapter"></div>
+        </div>
+        <label for="hf-custom-revision">Revision</label>
+        <input id="hf-custom-revision" type="text" autocomplete="off" spellcheck="false" placeholder="Optional, e.g. main">
+        <div class="button-row"><button id="hf-custom-fetch-btn" class="secondary" type="button">Fetch from HF</button></div>
+        <p id="hf-fetch-status" class="hint" role="status" hidden></p>
+        <div id="hf-fetch-result" class="hf-fetch-result" hidden></div>
+      </div>
+      </details>
+    </section>
+    <section aria-labelledby="adapters-heading"><details id="adapters-options" class="options"><summary id="adapters-heading">LoRA adapters (hook-safe)</summary>
+      <p id="adapters-base-status" class="hint" role="status">Load a base model (Qwen2/3/2.5-VL, Llama, or GPT-2) before loading LoRA adapters.</p>
+      <div class="button-row"><button id="adapter-refresh-btn" class="quiet" type="button">Refresh adapters</button><button id="adapter-deactivate-btn" class="secondary" type="button" disabled>Return to base</button></div>
+      <p id="adapters-status" class="hint" role="status" hidden></p>
+      <div id="adapter-list" class="adapter-list"></div>
+      <div class="hf-fetch-box">
+        <label for="adapter-load-path">Adapter folder or HF repo ID</label>
+        <input id="adapter-load-path" type="text" autocomplete="off" spellcheck="false" placeholder="/path/to/adapter or EastonS/...">
+        <div class="field-grid">
+          <div><label for="adapter-load-subfolder">Subfolder</label><input id="adapter-load-subfolder" type="text" autocomplete="off" spellcheck="false" placeholder="Optional"></div>
+          <div><label for="adapter-load-scale">Scale</label><input id="adapter-load-scale" type="number" min="-4" max="4" step="0.1" value="1.0"></div>
+        </div>
+        <label for="adapter-load-label">Display label</label>
+        <input id="adapter-load-label" type="text" autocomplete="off" spellcheck="false" placeholder="Optional label">
+        <div class="button-row"><button id="adapter-load-btn" type="button" disabled>Load LoRA adapter</button></div>
+      </div>
       </details>
     </section>
     <section aria-labelledby="open-heading"><details id="saved-options" class="options"><summary id="open-heading">Open a saved capture</summary>
@@ -122,7 +168,28 @@
       <div class="panel-heading"><div><h2 id="query-heading">You</h2></div></div>
       <label class="sr-only" for="prompt">Prompt</label>
       <textarea id="prompt" rows="2" maxlength="65536" placeholder="Enter a prompt…" spellcheck="false"></textarea>
-      <details id="prompt-guide" class="options"><summary>Prompt tips</summary><p id="prompt-help" class="hint">GPT-2 and standard Llama complete raw text. No Llama chat template is applied automatically. T5 uses a task prompt. DistilBERT predicts a [MASK]. ViT classifies an image.</p></details>
+      <details id="prompt-guide" class="options"><summary>Prompt tips</summary><p id="prompt-help" class="hint">GPT-2, Qwen, and standard Llama complete raw text in capture mode. T5 uses a task prompt. DistilBERT predicts a [MASK]. ViT classifies an image.</p></details>
+      <details id="hf-dataset-picker" class="options"><summary>HF dataset prompts &amp; traces</summary>
+        <div class="hf-dataset-controls">
+          <label for="hf-dataset-preset">Preset dataset</label>
+          <select id="hf-dataset-preset"><option value="">Custom Hugging Face dataset…</option></select>
+          <label for="hf-dataset-repo">Dataset repo ID</label>
+          <input id="hf-dataset-repo" type="text" autocomplete="off" spellcheck="false" placeholder="e.g. EastonS/conlang-reasoning-traces">
+          <div class="field-grid">
+            <div><label for="hf-dataset-config">Config</label><input id="hf-dataset-config" type="text" autocomplete="off" spellcheck="false" placeholder="Optional"></div>
+            <div><label for="hf-dataset-split">Split</label><input id="hf-dataset-split" type="text" autocomplete="off" spellcheck="false" placeholder="e.g. solved"></div>
+          </div>
+          <div class="hf-dataset-search-row">
+            <label class="sr-only" for="hf-dataset-query">Search dataset</label>
+            <input id="hf-dataset-query" type="search" autocomplete="off" placeholder="Search prompts or traces…">
+            <button id="hf-dataset-load-btn" class="secondary" type="button">Load</button>
+          </div>
+        </div>
+        <p id="hf-dataset-status" class="hint" role="status" hidden></p>
+        <div id="hf-dataset-list" class="hf-dataset-list"></div>
+        <div class="pager"><button id="hf-dataset-prev" class="quiet" type="button" disabled>← Prev</button><span id="hf-dataset-page" class="hint">0 items</span><button id="hf-dataset-next" class="quiet" type="button" disabled>Next →</button></div>
+        <div id="hf-dataset-selected-ref" class="hf-dataset-ref" hidden></div>
+      </details>
       <div id="image-input-group" hidden><label for="image-file">Input image · maximum 4 MiB</label><input id="image-file" type="file" accept="image/png,image/jpeg,image/webp"><p id="image-description" class="hint">Select a local PNG, JPEG, or WebP. It is sent only to this local app.</p></div>
       <p id="chat-mode-note" class="hint" hidden>Chat uses cached generation with no activation capture. History stays in this browser tab’s RAM; reloads and model loads clear it.</p>
       <details id="chat-options" class="options" hidden><summary>Chat limits</summary><label for="chat-output">Maximum new tokens</label><input id="chat-output" type="number" min="1" max="1024" value="512"><label for="chat-context">Context tokens (input and output)</label><input id="chat-context" type="number" min="1" max="32768" placeholder="Automatic"><p class="hint">Leave context blank for automatic sizing, which may shrink to fit GPU memory. A number requests that exact limit and is rejected if it cannot fit. Older turns may be omitted; the response reports the context used and omissions.</p></details>
@@ -239,6 +306,33 @@
           </div>
           <div id="lens-field-scroll" class="lens-field-scroll"><canvas id="lens-field-canvas" role="img" aria-label="Field display of the same read-out as the grid. Each column is one position's next-token distribution at the chosen depth. Use the Grid display for a table."></canvas></div>
           <p id="lens-field-key" class="lens-field-key">Each column is one position's next-token distribution at this depth. A word fills rows in proportion to its probability (16 rows = 100%), most likely on top. Grey fragments are probability outside the top 10 tokens. Choppier water and faster flicker mean higher entropy. Coloured blocks are tracked tokens; in the selected column, the outlined block is the model's answer. Motion adds no data.</p>
+          <details id="field-donor-replay" class="options"><summary>Saved Donor-Key Replay &amp; Exploratory "Dark Memory" Inspector (read-only)</summary>
+            <p class="hint">Depth-scrubbed replay from saved evaluation bundles only (never runs automatic live GPU injections). Baseline, no-op, shuffled-anchor, and random-subspace controls are always shown beside the bridged edit.</p>
+            <div class="obs-inline-row">
+              <label for="field-replay-fixture" class="sr-only">Saved replay fixture</label>
+              <select id="field-replay-fixture" aria-label="Saved replay fixture">
+                <option value="">Load saved replay fixture…</option>
+                <option value="exploratory_pass">Fixture: Exploratory Pass (beats nulls, within budget)</option>
+                <option value="entropy_drop_false_positive">Fixture: Entropy Drop False Positive (adverse outcome + damage breach)</option>
+              </select>
+              <button id="field-replay-load" class="secondary" type="button">Load Saved Replay JSON</button>
+              <label for="field-replay-depth">Replay depth</label>
+              <input id="field-replay-depth" type="range" min="0" max="2" step="0.05" value="2">
+            </div>
+            <label for="field-replay-json" class="sr-only">Saved donor-key replay JSON</label>
+            <textarea id="field-replay-json" rows="4" spellcheck="false" placeholder="Paste model-looking-glass-donor-replay-v1 JSON…"></textarea>
+            <p id="field-replay-status" class="compare-status-banner" role="status" aria-live="polite" hidden></p>
+            <div id="field-replay-body" hidden>
+              <div id="field-replay-disclaimer" class="obs-caveat" role="note"></div>
+              <div id="field-replay-meta" class="compare-controls-bar"></div>
+              <div class="table-scroll" tabindex="0" role="region" aria-label="Donor-key replay comparison tracks">
+                <table>
+                  <thead><tr><th>Track</th><th>Top Token</th><th>Target Answer Prob</th><th>Entropy</th><th>Effect Size</th></tr></thead>
+                  <tbody id="field-replay-tbody"></tbody>
+                </table>
+              </div>
+            </div>
+          </details>
         </div>
         <div id="lens-grid-scroll" class="lens-grid-scroll" tabindex="-1">
           <table id="lens-grid" class="lens-grid"><caption id="lens-grid-caption" class="sr-only">Top next-token read-out for every captured layer and input position</caption><thead id="lens-grid-head"></thead><tbody id="lens-grid-body"></tbody></table>
@@ -265,6 +359,919 @@
         <p id="lens-scope" class="lens-scope"></p>
       </div>
       <div id="lens-tooltip" class="lens-tooltip" role="presentation" hidden></div>
+    </section>
+    <section id="compare-view" class="compare-view" aria-labelledby="compare-heading" hidden>
+      <header class="compare-header">
+        <div>
+          <h2 id="compare-heading">Latent Distillation Observatory</h2>
+          <p class="compare-sub">Compare base vs. LoRA adapter, adapter vs. adapter, or checkpoints: activation diffs, Differential Logit Lens &amp; DLA, Causal Patching Sweep, LoRA Spectral X-Ray, and 3-Way Triad geometry.</p>
+        </div>
+        <div class="compare-header-actions">
+          <button id="compare-open-adapters" class="secondary" type="button">Manage HF &amp; LoRA adapters</button>
+          <button id="compare-export-btn" class="secondary" type="button" disabled>Export JSON</button>
+          <button id="compare-close-btn" class="quiet" type="button">Back to inspector</button>
+        </div>
+      </header>
+      <nav class="obs-tabs" role="tablist" aria-label="Observatory analysis views">
+        <button id="obs-tab-diff" class="obs-tab" type="button" role="tab" aria-selected="true" aria-controls="obs-panel-diff">Side-by-Side Diff</button>
+        <button id="obs-tab-lens" class="obs-tab" type="button" role="tab" aria-selected="false" aria-controls="obs-panel-lens">Diff Logit Lens &amp; DLA</button>
+        <button id="obs-tab-sweep" class="obs-tab" type="button" role="tab" aria-selected="false" aria-controls="obs-panel-sweep">Causal Patching Sweep</button>
+        <button id="obs-tab-spectral" class="obs-tab" type="button" role="tab" aria-selected="false" aria-controls="obs-panel-spectral">LoRA Spectral X-Ray</button>
+        <button id="obs-tab-triad" class="obs-tab" type="button" role="tab" aria-selected="false" aria-controls="obs-panel-triad">Triad &amp; 3D Trajectory</button>
+        <button id="obs-tab-superposition" class="obs-tab" type="button" role="tab" aria-selected="false" aria-controls="obs-panel-superposition">Superposition (α·A + β·B)</button>
+        <button id="obs-tab-batch" class="obs-tab" type="button" role="tab" aria-selected="false" aria-controls="obs-panel-batch">Batch Observatory</button>
+      </nav>
+      <div id="obs-panel-diff" class="obs-panel" role="tabpanel" aria-labelledby="obs-tab-diff">
+      <div class="compare-setup">
+        <div id="compare-recipes" class="compare-recipes" aria-label="Quick comparison presets" hidden></div>
+        <div class="compare-conditions">
+          <div class="compare-cond-card">
+            <div class="compare-cond-head"><span class="mlg-pill cond-a">Condition A</span></div>
+            <div class="compare-cond-fields">
+              <div class="full-span">
+                <label for="compare-a-kind">Source</label>
+                <select id="compare-a-kind">
+                  <option value="base" selected>Base model (no LoRA)</option>
+                  <option value="adapter">Loaded LoRA adapter</option>
+                  <option value="adapter_recipe">Multi-adapter recipe (α·A + β·B)</option>
+                  <option value="checkpoint">Local checkpoint path</option>
+                </select>
+              </div>
+              <div id="compare-a-adapter-wrap" hidden>
+                <label for="compare-a-adapter">LoRA adapter</label>
+                <select id="compare-a-adapter"><option value="">No LoRA adapters loaded…</option></select>
+              </div>
+              <div id="compare-a-scale-wrap" hidden>
+                <label for="compare-a-scale">Scale</label>
+                <input id="compare-a-scale" type="number" min="-4" max="4" step="0.1" value="1.0">
+              </div>
+              <div id="compare-a-rank-wrap" class="full-span" hidden>
+                <label for="compare-a-rank-slice">Spectral rank slice <span class="muted">(optional, e.g. 0:1 or 1:16)</span></label>
+                <input id="compare-a-rank-slice" type="text" autocomplete="off" spellcheck="false" placeholder="Full rank (leave blank)">
+              </div>
+              <div id="compare-a-recipe-wrap" class="full-span" hidden>
+                <div class="compare-prompt-head">
+                  <label>Adapter terms (2 to 8)</label>
+                  <button id="compare-a-recipe-add" class="quiet" type="button">+ Add term</button>
+                </div>
+                <div id="compare-a-recipe-list" class="triad-conditions-list"></div>
+              </div>
+              <div id="compare-a-path-wrap" class="full-span" hidden>
+                <label for="compare-a-path">Checkpoint folder</label>
+                <input id="compare-a-path" type="text" autocomplete="off" spellcheck="false" list="model-choices" placeholder="/path/to/checkpoint-a">
+              </div>
+            </div>
+          </div>
+          <div class="compare-swap-col">
+            <button id="compare-swap-btn" class="compare-swap-btn secondary" type="button" title="Swap Condition A and B" aria-label="Swap Condition A and B">⇄</button>
+          </div>
+          <div class="compare-cond-card">
+            <div class="compare-cond-head"><span class="mlg-pill cond-b">Condition B</span></div>
+            <div class="compare-cond-fields">
+              <div class="full-span">
+                <label for="compare-b-kind">Source</label>
+                <select id="compare-b-kind">
+                  <option value="base">Base model (no LoRA)</option>
+                  <option value="adapter" selected>Loaded LoRA adapter</option>
+                  <option value="adapter_recipe">Multi-adapter recipe (α·A + β·B)</option>
+                  <option value="checkpoint">Local checkpoint path</option>
+                </select>
+              </div>
+              <div id="compare-b-adapter-wrap">
+                <label for="compare-b-adapter">LoRA adapter</label>
+                <select id="compare-b-adapter"><option value="">No LoRA adapters loaded…</option></select>
+              </div>
+              <div id="compare-b-scale-wrap">
+                <label for="compare-b-scale">Scale</label>
+                <input id="compare-b-scale" type="number" min="-4" max="4" step="0.1" value="1.0">
+              </div>
+              <div id="compare-b-rank-wrap" class="full-span">
+                <label for="compare-b-rank-slice">Spectral rank slice <span class="muted">(optional, e.g. 0:1 or 1:16)</span></label>
+                <input id="compare-b-rank-slice" type="text" autocomplete="off" spellcheck="false" placeholder="Full rank (leave blank)">
+              </div>
+              <div id="compare-b-recipe-wrap" class="full-span" hidden>
+                <div class="compare-prompt-head">
+                  <label>Adapter terms (2 to 8)</label>
+                  <button id="compare-b-recipe-add" class="quiet" type="button">+ Add term</button>
+                </div>
+                <div id="compare-b-recipe-list" class="triad-conditions-list"></div>
+              </div>
+              <div id="compare-b-path-wrap" class="full-span" hidden>
+                <label for="compare-b-path">Checkpoint folder</label>
+                <input id="compare-b-path" type="text" autocomplete="off" spellcheck="false" list="model-choices" placeholder="/path/to/checkpoint-b">
+              </div>
+            </div>
+          </div>
+        </div>
+        <div class="compare-prompt-card">
+          <div class="compare-prompt-head">
+            <label for="compare-prompt">Shared prompt</label>
+            <button id="compare-copy-prompt" class="quiet" type="button">Copy from chat prompt</button>
+          </div>
+          <textarea id="compare-prompt" rows="3" maxlength="65536" spellcheck="false" placeholder="Enter a prompt or pick one from HF dataset prompts &amp; traces…"></textarea>
+          <div class="compare-options-row">
+            <div class="compare-opt-field">
+              <label for="compare-layers">Layers</label>
+              <input id="compare-layers" type="text" value="all" placeholder="all or 0, 4, 8" autocomplete="off">
+            </div>
+            <div class="compare-opt-field">
+              <fieldset><legend>Sites</legend><div id="compare-targets" class="checklist"><label><input type="checkbox" value="attention" checked> attention</label><label><input type="checkbox" value="mlp" checked> mlp</label><label><input type="checkbox" value="block" checked> block</label></div></fieldset>
+            </div>
+            <div class="compare-opt-field">
+              <label for="compare-max-tokens">Max new tokens</label>
+              <input id="compare-max-tokens" type="number" min="1" max="64" value="1">
+            </div>
+          </div>
+          <div class="compare-run-bar">
+            <button id="compare-run-btn" class="compare-primary-btn" type="button">Run comparison →</button>
+          </div>
+        </div>
+      </div>
+      <p id="compare-status" class="compare-status-banner" role="status" aria-live="polite" hidden></p>
+      <div id="compare-results" class="compare-results" hidden>
+        <div id="compare-controls-bar" class="compare-controls-bar" aria-label="Verification controls"></div>
+        <div class="compare-tokens-card">
+          <h3>Shared input tokens</h3>
+          <p class="hint">Click a token position to inspect its per-feature activation diff and target it for intervention.</p>
+          <div id="compare-token-strip" class="compare-token-strip" role="group" aria-label="Shared tokens"></div>
+        </div>
+        <section class="compare-section-card" aria-labelledby="compare-heatmap-heading">
+          <div class="compare-section-head">
+            <div>
+              <h3 id="compare-heatmap-heading">Activation Divergence Observatory</h3>
+              <p class="hint">Switch between Layer × Site heatmap, Layer × Token propagation map, and multi-site depth curves. Click any cell or point to inspect exact features.</p>
+            </div>
+            <div class="compare-viz-controls">
+              <div class="compare-view-tabs" role="group" aria-label="Activation diff view">
+                <button id="compare-viz-heatmap" type="button" aria-pressed="true">Layer × Site</button>
+                <button id="compare-viz-propagation" type="button" aria-pressed="false">Layer × Token</button>
+                <button id="compare-viz-curves" type="button" aria-pressed="false">Depth Curves</button>
+              </div>
+              <div id="compare-prop-site-wrap" class="compare-metric-select" hidden>
+                <label for="compare-prop-site">Site</label>
+                <select id="compare-prop-site">
+                  <option value="block" selected>block</option>
+                  <option value="mlp">mlp</option>
+                  <option value="attention">attention</option>
+                </select>
+              </div>
+              <div class="compare-metric-select">
+                <label for="compare-metric">Metric</label>
+                <select id="compare-metric">
+                  <option value="l2_diff" selected>L2 Δ</option>
+                  <option value="rel_l2_diff">Relative L2 Δ</option>
+                  <option value="cosine_dist">Cosine distance</option>
+                  <option value="max_abs_diff">Max |Δ|</option>
+                  <option value="mean_abs_diff">Mean |Δ|</option>
+                </select>
+              </div>
+            </div>
+          </div>
+          <div id="compare-depth-summary" class="compare-stats-row" hidden></div>
+          <div id="compare-heatmap-panel">
+            <div class="compare-heatmap-scroll">
+              <table class="compare-heatmap"><thead id="compare-heatmap-head"></thead><tbody id="compare-heatmap-body"></tbody></table>
+            </div>
+          </div>
+          <div id="compare-propagation-panel" hidden>
+            <div class="compare-heatmap-scroll">
+              <table class="compare-heatmap compare-prop-table"><thead id="compare-prop-head"></thead><tbody id="compare-prop-body"></tbody></table>
+            </div>
+          </div>
+          <div id="compare-curves-panel" class="compare-curves-panel" hidden>
+            <div id="compare-curves-legend" class="compare-curves-legend"></div>
+            <div id="compare-curves-svg" class="compare-curves-svg"></div>
+          </div>
+          <div id="compare-heatmap-legend" class="compare-legend"></div>
+          <div class="compare-pos-strip">
+            <h4 id="compare-pos-title">Select a cell in the heatmap to view per-position diffs.</h4>
+            <div id="compare-pos-bars" class="compare-pos-bars" role="group" aria-label="Per-token activation diff"></div>
+          </div>
+        </section>
+        <div class="compare-split-grid">
+          <section class="compare-section-card" aria-labelledby="compare-detail-heading">
+            <div class="compare-section-head">
+              <div>
+                <h3 id="compare-detail-heading">Feature Diff Inspector</h3>
+                <p id="compare-detail-title" class="hint">Select a heatmap cell and token position.</p>
+              </div>
+            </div>
+            <div id="compare-detail-stats" class="compare-stats-row"></div>
+            <div id="compare-top-movers" class="compare-top-movers"></div>
+            <p id="compare-detail-status" class="hint" role="status" hidden></p>
+            <div class="table-scroll" tabindex="0" role="region" aria-label="Per-feature activation diff">
+              <table><thead><tr><th>Feat</th><th>A</th><th>B</th><th>Δ (B−A)</th><th>|Δ|</th></tr></thead><tbody id="compare-detail-body"></tbody></table>
+            </div>
+            <div class="pager"><button id="compare-detail-prev" class="quiet" type="button" disabled>← Prev</button><span id="compare-detail-page" class="hint"></span><button id="compare-detail-next" class="quiet" type="button" disabled>Next →</button></div>
+          </section>
+          <section class="compare-section-card" aria-labelledby="compare-shift-heading">
+            <div class="compare-section-head">
+              <div>
+                <h3 id="compare-shift-heading">Logit &amp; Probability Shift</h3>
+                <p class="hint">Full-vocabulary float64 divergence and top next-token movers (B vs. A).</p>
+              </div>
+              <div class="compare-view-tabs" role="group" aria-label="Diverging chart axis">
+                <button id="compare-shift-axis-prob" type="button" aria-pressed="true">Δ Prob pp</button>
+                <button id="compare-shift-axis-logit" type="button" aria-pressed="false">Δ Logit</button>
+              </div>
+            </div>
+            <div id="compare-divergence-kpis" class="compare-stats-row"></div>
+            <div class="compare-top-tokens">
+              <div id="compare-top-a" class="compare-tok-box"></div>
+              <div id="compare-top-b" class="compare-tok-box cond-b"></div>
+            </div>
+            <div id="compare-tornado" class="compare-tornado" aria-label="Diverging token shift chart"></div>
+            <div class="table-scroll" tabindex="0" role="region" aria-label="Top logit and probability shifts">
+              <table><thead><tr><th>Token · ID</th><th>A %</th><th>B %</th><th>Δ pp</th><th>A logit</th><th>B logit</th><th>Δ logit</th><th>Rank</th></tr></thead><tbody id="compare-shift-body"></tbody></table>
+            </div>
+          </section>
+        </div>
+        <section id="compare-intervention-card" class="compare-section-card" aria-labelledby="compare-int-heading">
+          <h3 id="compare-int-heading">Controlled Intervention (A ↔ B Patch / Edit)</h3>
+          <p class="hint">Apply a scoped hook intervention at one layer, site, and token position; base weights stay untouched and 0 hooks remain afterward.</p>
+          <div class="compare-intervention-grid">
+            <div>
+              <label for="compare-int-target">Target condition</label>
+              <select id="compare-int-target"><option value="b" selected>Condition B</option><option value="a">Condition A</option></select>
+            </div>
+            <div>
+              <label for="compare-int-op">Operation</label>
+              <select id="compare-int-op">
+                <option value="patch_from_other" selected>Patch from other (A↔B)</option>
+                <option value="zero">Zero vector</option>
+                <option value="add">Add to feature</option>
+                <option value="replace">Replace feature</option>
+              </select>
+            </div>
+            <div>
+              <label for="compare-int-layer">Layer</label>
+              <input id="compare-int-layer" type="number" min="0" step="1" value="0">
+            </div>
+            <div>
+              <label for="compare-int-site">Site</label>
+              <select id="compare-int-site"><option value="attention">attention</option><option value="mlp">mlp</option><option value="block" selected>block</option></select>
+            </div>
+            <div>
+              <label for="compare-int-pos">Token position</label>
+              <input id="compare-int-pos" type="number" min="0" step="1" value="0">
+            </div>
+            <div id="compare-int-alpha-wrap">
+              <label for="compare-int-alpha">Patch α (0..1)</label>
+              <input id="compare-int-alpha" type="number" min="-2" max="2" step="0.1" value="1.0">
+            </div>
+            <div id="compare-int-feature-wrap" hidden>
+              <label for="compare-int-feature">Feature index</label>
+              <input id="compare-int-feature" type="number" min="0" step="1" value="0">
+            </div>
+            <div id="compare-int-value-wrap" hidden>
+              <label for="compare-int-value">Value</label>
+              <input id="compare-int-value" type="number" step="any" value="0">
+            </div>
+            <div>
+              <button id="compare-intervention-run" class="compare-primary-btn" type="button" disabled>Run with intervention</button>
+            </div>
+          </div>
+          <div id="compare-intervention-result" class="compare-intervention-result" hidden></div>
+          <div id="compare-ledger-wrap" class="compare-ledger-wrap" hidden>
+            <div class="compare-section-head">
+              <div>
+                <h4>Intervention Experiment Ledger (this session)</h4>
+                <p class="hint">Every controlled patch/edit run in this session is recorded below for multi-layer causal comparison.</p>
+              </div>
+              <div class="compare-header-actions">
+                <button id="compare-ledger-csv" class="quiet" type="button">Export CSV</button>
+                <button id="compare-ledger-clear" class="quiet" type="button">Clear ledger</button>
+              </div>
+            </div>
+            <div class="table-scroll" tabindex="0" role="region" aria-label="Intervention experiment ledger">
+              <table><thead><tr><th>#</th><th>Target</th><th>Op</th><th>Layer · Site · Pos</th><th>Param</th><th>Edit L2</th><th>KL(before‖after)</th><th>JS Gap Closed</th><th>Controls</th><th>Edited output</th><th>Action</th></tr></thead><tbody id="compare-ledger-body"></tbody></table>
+            </div>
+          </div>
+        </section>
+      </div>
+      </div>
+
+      <!-- Phase 2 Panel 1: Differential Logit Lens & Direct Logit Attribution -->
+      <div id="obs-panel-lens" class="obs-panel" role="tabpanel" aria-labelledby="obs-tab-lens" hidden>
+        <section class="compare-section-card" aria-labelledby="dlens-heading">
+          <div class="compare-section-head">
+            <div>
+              <h3 id="dlens-heading">Differential Logit Lens &amp; Direct Logit Attribution (DLA)</h3>
+              <p class="hint">Zero-extra-forward read-out of the active comparison's captured block activations (A vs B) plus linear raw unembed projection DLA for attention &amp; MLP outputs.</p>
+            </div>
+            <div class="compare-header-actions">
+              <button id="dlens-run-btn" class="compare-primary-btn" type="button">Run Diff Logit Lens →</button>
+              <button id="dlens-export-btn" class="secondary" type="button" disabled>Export JSON</button>
+            </div>
+          </div>
+          <div class="obs-controls-grid">
+            <div>
+              <label for="dlens-position">Token position</label>
+              <select id="dlens-position"><option value="">Last token (default)</option></select>
+            </div>
+            <div>
+              <label for="dlens-topk">Top-K tokens</label>
+              <input id="dlens-topk" type="number" min="1" max="10" value="5">
+            </div>
+            <div class="obs-pin-input-wrap">
+              <label for="dlens-pin-input">Pin / track token <span class="muted">(max 8)</span></label>
+              <div class="obs-inline-row">
+                <input id="dlens-pin-input" type="text" maxlength="64" autocomplete="off" spellcheck="false" placeholder="e.g. happy, sad, or token text…">
+                <button id="dlens-pin-add" class="secondary" type="button">Pin token</button>
+              </div>
+            </div>
+          </div>
+          <div id="dlens-pin-chips" class="obs-chip-bar" aria-label="Pinned tokens"></div>
+          <p id="dlens-status" class="compare-status-banner" role="status" aria-live="polite" hidden></p>
+          <div id="dlens-results" class="obs-results" hidden>
+            <div id="dlens-meta-bar" class="compare-controls-bar"></div>
+            <div id="dlens-caveat" class="obs-caveat" role="note"></div>
+            <div class="obs-chart-card">
+              <div class="compare-section-head">
+                <div>
+                  <h4>Layer-by-Layer Distribution Crystallization (A vs B)</h4>
+                  <p class="hint">Click any layer point to inspect that depth's promoted/suppressed tokens and Attention vs MLP DLA breakdown.</p>
+                </div>
+                <div class="compare-view-tabs" role="group" aria-label="Diff lens curve mode">
+                  <button id="dlens-curve-div" type="button" aria-pressed="true">KL / JS / TV</button>
+                  <button id="dlens-curve-ent" type="button" aria-pressed="false">Entropy (A vs B)</button>
+                </div>
+              </div>
+              <div id="dlens-curve-legend" class="compare-curves-legend"></div>
+              <div id="dlens-curve-svg" class="compare-curves-svg"></div>
+            </div>
+            <div id="dlens-pinned-card" class="obs-chart-card" hidden>
+              <div class="compare-section-head">
+                <div>
+                  <h4>Pinned-Token Dual Trajectories (Solid = Condition A · Dashed = Condition B)</h4>
+                  <p class="hint">Track where specific target tokens emerge, diverge, or flip rank across depth.</p>
+                </div>
+                <div class="compare-view-tabs" role="group" aria-label="Pinned trajectory axis">
+                  <button id="dlens-pin-axis-prob" type="button" aria-pressed="true">Probability %</button>
+                  <button id="dlens-pin-axis-rank" type="button" aria-pressed="false">Token Rank (log)</button>
+                </div>
+              </div>
+              <div id="dlens-pinned-legend" class="compare-curves-legend"></div>
+              <div id="dlens-pinned-svg" class="compare-curves-svg"></div>
+              <details class="options"><summary>Pinned trajectories table</summary>
+                <div class="table-scroll"><table id="dlens-pinned-table"><thead id="dlens-pinned-thead"></thead><tbody id="dlens-pinned-tbody"></tbody></table></div>
+              </details>
+            </div>
+            <div class="compare-split-grid">
+              <section class="obs-chart-card" aria-labelledby="dlens-dla-heading">
+                <div class="compare-section-head">
+                  <div>
+                    <h4 id="dlens-dla-heading">Attention vs MLP Direct Logit Attribution (DLA)</h4>
+                    <p id="dlens-dla-sub" class="hint">Linear raw unembed projection (Δh @ W_U) — skips nonlinear final_norm.</p>
+                  </div>
+                  <div class="compare-metric-select">
+                    <label for="dlens-layer-select">Layer</label>
+                    <select id="dlens-layer-select"></select>
+                  </div>
+                </div>
+                <div id="dlens-dla-bars" class="obs-dla-bars"></div>
+                <details class="options"><summary>DLA exact values table</summary>
+                  <div class="table-scroll"><table><thead><tr><th>Token · ID</th><th>Attention DLA</th><th>MLP DLA</th><th>Raw Sum (Attn+MLP)</th></tr></thead><tbody id="dlens-dla-tbody"></tbody></table></div>
+                </details>
+              </section>
+              <section class="obs-chart-card" aria-labelledby="dlens-movers-heading">
+                <div class="compare-section-head">
+                  <div>
+                    <h4 id="dlens-movers-heading">Layer Read-out: Top Promoted &amp; Suppressed (B − A)</h4>
+                    <p id="dlens-movers-sub" class="hint">Click any token to pin it and track its trajectory across all layers.</p>
+                  </div>
+                </div>
+                <div class="compare-top-tokens">
+                  <div id="dlens-top-a" class="compare-tok-box"></div>
+                  <div id="dlens-top-b" class="compare-tok-box cond-b"></div>
+                </div>
+                <div class="table-scroll">
+                  <table><thead><tr><th>Dir</th><th>Token · ID</th><th>A %</th><th>B %</th><th>Δ logit</th><th>Rank A→B</th><th>Pin</th></tr></thead><tbody id="dlens-movers-tbody"></tbody></table>
+                </div>
+              </section>
+            </div>
+          </div>
+        </section>
+      </div>
+
+      <!-- Phase 2 Panel 2: Automated Causal Patching Sweep -->
+      <div id="obs-panel-sweep" class="obs-panel" role="tabpanel" aria-labelledby="obs-tab-sweep" hidden>
+        <section class="compare-section-card" aria-labelledby="sweep-heading">
+          <div class="compare-section-head">
+            <div>
+              <h3 id="sweep-heading">Automated Causal Patching Sweep</h3>
+              <p class="hint">Patch each (layer, site) of the target condition with the donor's clean activation to separate epiphenomenal activation drift from true causal bottlenecks.</p>
+            </div>
+            <div class="compare-header-actions">
+              <button id="sweep-run-btn" class="compare-primary-btn" type="button">Run Selected Site(s) →</button>
+              <button id="sweep-run-all-btn" class="secondary" type="button" title="Runs attention, mlp, and block sequentially (1 request per site) to stay under the 48-point per-request cap">Run All 3 Sites (Sequential)</button>
+              <button id="sweep-export-btn" class="secondary" type="button" disabled>Export JSON</button>
+            </div>
+          </div>
+          <div class="obs-controls-grid">
+            <div>
+              <label for="sweep-target">Target condition (to patch)</label>
+              <select id="sweep-target">
+                <option value="b" selected>Patch Condition B ← Donor A</option>
+                <option value="a">Patch Condition A ← Donor B</option>
+              </select>
+            </div>
+            <div>
+              <fieldset><legend>Sites (default: block; max 48 pts/req)</legend>
+                <div id="sweep-sites" class="checklist">
+                  <label><input type="checkbox" value="attention"> attention</label>
+                  <label><input type="checkbox" value="mlp"> mlp</label>
+                  <label><input type="checkbox" value="block" checked> block</label>
+                </div>
+              </fieldset>
+            </div>
+            <div>
+              <label for="sweep-layers">Layers</label>
+              <input id="sweep-layers" type="text" value="all" placeholder="all or 0, 4, 8, 12">
+            </div>
+            <div>
+              <label for="sweep-pos">Token position <span class="muted">(blank = last)</span></label>
+              <input id="sweep-pos" type="number" min="0" step="1" placeholder="Last token">
+            </div>
+            <div>
+              <label for="sweep-alpha">Patch α</label>
+              <input id="sweep-alpha" type="number" min="-2" max="2" step="0.1" value="1.0">
+            </div>
+            <div class="obs-check-cell">
+              <label class="check-row" for="sweep-cumulative"><input id="sweep-cumulative" type="checkbox"> Cumulative window (0..L)</label>
+              <span id="sweep-point-budget" class="hint">Uses Condition A/B &amp; prompt from Side-by-Side Diff (including rank_slice).</span>
+            </div>
+          </div>
+          <p id="sweep-status" class="compare-status-banner" role="status" aria-live="polite" hidden></p>
+          <div id="sweep-results" class="obs-results" hidden>
+            <div id="sweep-controls-bar" class="compare-controls-bar"></div>
+            <div id="sweep-baseline-kpis" class="compare-stats-row"></div>
+            <div id="sweep-caveat" class="obs-caveat" role="note"></div>
+            <div class="compare-section-head">
+              <div>
+                <h4>Causal Restoration vs. Raw Activation Drift</h4>
+                <p class="hint">Diverging restoration scale preserves un-clipped negative values (patch worsening divergence) and &gt;100% overshoot; renders <code>—</code> when baseline divergence is zero.</p>
+              </div>
+              <div class="compare-metric-select">
+                <label for="sweep-metric">Sweep metric</label>
+                <select id="sweep-metric">
+                  <option value="js_restoration_pct" selected>JS Restoration %</option>
+                  <option value="tv_restoration_pct">TV Restoration %</option>
+                  <option value="top_token_delta_prob">Donor Top-Token Δ Prob</option>
+                  <option value="kl_before_after">KL(before ‖ after)</option>
+                </select>
+              </div>
+            </div>
+            <div class="compare-split-grid">
+              <div class="obs-chart-card">
+                <h4>Causal Patching Sweep Heatmap (Layer × Site)</h4>
+                <div class="compare-heatmap-scroll">
+                  <table class="compare-heatmap"><thead id="sweep-hm-head"></thead><tbody id="sweep-hm-body"></tbody></table>
+                </div>
+                <div id="sweep-hm-legend" class="compare-legend"></div>
+              </div>
+              <div class="obs-chart-card">
+                <h4 id="sweep-diff-heading">Paired Raw Activation Diff Heatmap</h4>
+                <p id="sweep-diff-sub" class="hint">Compare raw activation divergence alongside causal restoration to spot epiphenomenal drift.</p>
+                <div class="compare-heatmap-scroll">
+                  <table class="compare-heatmap"><thead id="sweep-diff-head"></thead><tbody id="sweep-diff-body"></tbody></table>
+                </div>
+              </div>
+            </div>
+            <div class="obs-chart-card">
+              <h4>Restoration Depth Curve (Un-clipped: Negative = Worsened · &gt;100% = Overshoot)</h4>
+              <div id="sweep-curve-legend" class="compare-curves-legend"></div>
+              <div id="sweep-curve-svg" class="compare-curves-svg"></div>
+            </div>
+          </div>
+        </section>
+      </div>
+
+      <!-- Phase 2 Panel 3: LoRA Weight-Space Spectral & Subspace X-Ray -->
+      <div id="obs-panel-spectral" class="obs-panel" role="tabpanel" aria-labelledby="obs-tab-spectral" hidden>
+        <section class="compare-section-card" aria-labelledby="spectral-heading">
+          <div class="compare-section-head">
+            <div>
+              <h3 id="spectral-heading">LoRA Weight-Space Spectral &amp; Subspace X-Ray</h3>
+              <p class="hint">Exact O(r²d) QR/SVD decomposition of loaded LoRA weight updates (0 forward passes). Compare weight-update alignment and principal subspace overlap against chance baselines.</p>
+            </div>
+            <div class="compare-header-actions">
+              <button id="spectral-run-btn" class="compare-primary-btn" type="button">Analyze LoRA(s) →</button>
+              <button id="spectral-export-btn" class="secondary" type="button" disabled>Export JSON</button>
+            </div>
+          </div>
+          <div class="obs-controls-grid">
+            <div>
+              <label for="spectral-adapter-a">Primary LoRA adapter</label>
+              <select id="spectral-adapter-a"><option value="">No LoRA adapters loaded…</option></select>
+            </div>
+            <div>
+              <label for="spectral-adapter-b">Compare with adapter <span class="muted">(optional)</span></label>
+              <select id="spectral-adapter-b"><option value="">Single-adapter spectral X-ray only</option></select>
+            </div>
+            <div>
+              <label for="spectral-topk">Top-K singular values</label>
+              <input id="spectral-topk" type="number" min="1" max="32" value="8">
+            </div>
+            <div>
+              <label for="spectral-metric">Matrix metric</label>
+              <select id="spectral-metric">
+                <option value="frobenius_norm" selected>Frobenius Energy ‖ΔW‖_F</option>
+                <option value="effective_rank">Effective Rank (exp H)</option>
+                <option value="energy_top1">Top-1 SV Energy Share</option>
+                <option value="energy_top4">Top-4 SV Energy Share</option>
+                <option value="frobenius_cosine">Weight-Update Alignment (Frobenius cos)</option>
+                <option value="subspace_overlap_u">Left Subspace Overlap (U)</option>
+                <option value="subspace_overlap_v">Right Subspace Overlap (V)</option>
+                <option value="norm_ratio">Norm Ratio (‖ΔW₂‖ / ‖ΔW₁‖)</option>
+              </select>
+            </div>
+          </div>
+          <p id="spectral-status" class="compare-status-banner" role="status" aria-live="polite" hidden></p>
+          <div id="spectral-results" class="obs-results" hidden>
+            <div id="spectral-summary-kpis" class="compare-stats-row"></div>
+            <div id="spectral-caveat" class="obs-caveat" role="note"></div>
+            <div id="spectral-proj-bars" class="obs-proj-bars"></div>
+            <div class="obs-chart-card">
+              <div class="compare-section-head">
+                <div>
+                  <h4 id="spectral-matrix-title">Layer × Projection Matrix</h4>
+                  <p class="hint">Click any cell to inspect its singular-value spectrum and cross-adapter subspace overlap.</p>
+                </div>
+              </div>
+              <div class="compare-heatmap-scroll">
+                <table class="compare-heatmap"><thead id="spectral-hm-head"></thead><tbody id="spectral-hm-body"></tbody></table>
+              </div>
+              <div id="spectral-hm-legend" class="compare-legend"></div>
+            </div>
+            <div class="compare-split-grid">
+              <section class="obs-chart-card" aria-labelledby="spectral-sv-heading">
+                <h4 id="spectral-sv-heading">Singular-Value Spectrum</h4>
+                <p id="spectral-sv-sub" class="hint">Click a module cell above to inspect its singular values and cumulative energy.</p>
+                <div id="spectral-sv-kpis" class="compare-stats-row"></div>
+                <div id="spectral-sv-svg" class="compare-curves-svg"></div>
+              </section>
+              <section class="obs-chart-card" aria-labelledby="spectral-ablation-heading">
+                <h4 id="spectral-ablation-heading">1-Click Rank-1..k Spectral Ablation Selector</h4>
+                <p class="hint">Restrict an adapter to a specific singular-value slice <code>[start, end)</code> without mutating base or adapter weights (e.g. <code>[0, 1]</code> for Rank-1 vs control <code>[1, r]</code>).</p>
+                <div class="obs-ablation-grid">
+                  <div>
+                    <label for="spectral-ablate-side">Target condition in Compare</label>
+                    <select id="spectral-ablate-side">
+                      <option value="b" selected>Condition B</option>
+                      <option value="a">Condition A</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label for="spectral-ablate-start">Slice start (0-based)</label>
+                    <input id="spectral-ablate-start" type="number" min="0" step="1" value="0">
+                  </div>
+                  <div>
+                    <label for="spectral-ablate-end">Slice end (exclusive)</label>
+                    <input id="spectral-ablate-end" type="number" min="1" step="1" value="1">
+                  </div>
+                </div>
+                <div id="spectral-ablate-presets" class="compare-recipes"></div>
+                <div class="button-row">
+                  <button id="spectral-ablate-apply" class="secondary" type="button">Load slice into Compare</button>
+                  <button id="spectral-ablate-run" class="compare-primary-btn" type="button">Apply &amp; Run Compare →</button>
+                </div>
+              </section>
+            </div>
+          </div>
+        </section>
+      </div>
+
+      <!-- Phase 2 Panel 4: Latent Distillation Triad & 3D Trajectory -->
+      <div id="obs-panel-triad" class="obs-panel" role="tabpanel" aria-labelledby="obs-tab-triad" hidden>
+        <section class="compare-section-card" aria-labelledby="triad-heading">
+          <div class="compare-section-head">
+            <div>
+              <h3 id="triad-heading">Latent Distillation Triad &amp; Scale-Sweep Trajectory</h3>
+              <p class="hint">Measure drift geometry of 2–7 conditions relative to one anchor (e.g. Base vs Teacher LoRA vs Distilled Student LoRA, or a LoRA scale sweep), plus 2D/3D SVD trajectories.</p>
+            </div>
+            <div class="compare-header-actions">
+              <button id="triad-run-btn" class="compare-primary-btn" type="button">Run Triad Geometry →</button>
+              <button id="triad-export-btn" class="secondary" type="button" disabled>Export JSON</button>
+            </div>
+          </div>
+          <div id="triad-presets-bar" class="compare-recipes"></div>
+          <div class="obs-controls-grid">
+            <div>
+              <label for="triad-anchor-kind">Anchor condition</label>
+              <select id="triad-anchor-kind">
+                <option value="base" selected>Base model (no LoRA)</option>
+                <option value="adapter">Loaded LoRA adapter</option>
+              </select>
+            </div>
+            <div id="triad-anchor-adapter-wrap" hidden>
+              <label for="triad-anchor-adapter">Anchor adapter</label>
+              <select id="triad-anchor-adapter"></select>
+            </div>
+            <div>
+              <label for="triad-layers">Layers</label>
+              <input id="triad-layers" type="text" value="all" placeholder="all or 0, 4, 8">
+            </div>
+            <div>
+              <label for="triad-site">Site</label>
+              <select id="triad-site">
+                <option value="block" selected>block</option>
+                <option value="mlp">mlp</option>
+                <option value="attention">attention</option>
+              </select>
+            </div>
+            <div>
+              <label for="triad-pos">Token position <span class="muted">(blank = last)</span></label>
+              <input id="triad-pos" type="number" min="0" step="1" placeholder="Last token">
+            </div>
+          </div>
+          <div class="triad-cond-section">
+            <div class="compare-section-head">
+              <h4>Compared Conditions (2 to 7)</h4>
+              <button id="triad-add-cond" class="secondary" type="button">+ Add condition</button>
+            </div>
+            <div id="triad-conditions-list" class="triad-conditions-list"></div>
+          </div>
+          <p id="triad-status" class="compare-status-banner" role="status" aria-live="polite" hidden></p>
+          <div id="triad-results" class="obs-results" hidden>
+            <div id="triad-controls-bar" class="compare-controls-bar"></div>
+            <div id="triad-caveat" class="obs-caveat" role="note"></div>
+            <div id="triad-outputs-grid" class="triad-outputs-grid"></div>
+            <div class="obs-chart-card">
+              <div class="compare-section-head">
+                <div>
+                  <h4>Interactive 2D / 3D SVD Latent Trajectory</h4>
+                  <p id="triad-traj-sub" class="hint">Default: drift_trajectory_3d (drift from anchor separates conditions cleanly; hidden-state trajectory_3d is dominated by layer depth).</p>
+                </div>
+                <div class="compare-viz-controls">
+                  <div class="compare-view-tabs" role="group" aria-label="Trajectory source">
+                    <button id="triad-src-drift" type="button" aria-pressed="true">Drift Trajectory</button>
+                    <button id="triad-src-hidden" type="button" aria-pressed="false">Hidden States</button>
+                  </div>
+                  <div class="compare-view-tabs" role="group" aria-label="Trajectory render mode">
+                    <button id="triad-mode-3d" type="button" aria-pressed="true">3D Orbit</button>
+                    <button id="triad-mode-2d" type="button" aria-pressed="false">2D SVG</button>
+                  </div>
+                  <div id="triad-plane-wrap" class="compare-metric-select" hidden>
+                    <label for="triad-plane">Plane</label>
+                    <select id="triad-plane">
+                      <option value="xy" selected>PC1 × PC2</option>
+                      <option value="xz">PC1 × PC3</option>
+                      <option value="yz">PC2 × PC3</option>
+                    </select>
+                  </div>
+                </div>
+              </div>
+              <div id="triad-traj-legend" class="compare-curves-legend"></div>
+              <div id="triad-3d-canvas" class="triad-3d-canvas"></div>
+              <div id="triad-2d-svg" class="compare-curves-svg" hidden></div>
+              <p id="triad-traj-variance" class="hint"></p>
+            </div>
+            <div class="obs-chart-card">
+              <div class="compare-section-head">
+                <div>
+                  <h4>Pairwise Drift Geometry Across Layers</h4>
+                  <p class="hint">Ordered pair (Teacher → Student): alignment cosine, transfer ratio, and residual orthogonal to the selected teacher-drift vector.</p>
+                </div>
+                <div class="compare-metric-select">
+                  <label for="triad-pair-select">Ordered pair</label>
+                  <select id="triad-pair-select"></select>
+                </div>
+              </div>
+              <div id="triad-geom-legend" class="compare-curves-legend"></div>
+              <div id="triad-geom-svg" class="compare-curves-svg"></div>
+              <details class="options" open><summary>Layer-by-layer triad geometry table</summary>
+                <div class="table-scroll">
+                  <table><thead><tr><th>Layer</th><th>Teacher L2 Δ</th><th>Student L2 Δ</th><th>Alignment cos</th><th>Transfer ratio</th><th>Residual orthogonal to teacher drift</th></tr></thead><tbody id="triad-geom-tbody"></tbody></table>
+                </div>
+              </details>
+            </div>
+          </div>
+        </section>
+      </div>
+
+      <!-- Panel 5: Multi-Adapter Algebraic Superposition & Linear-Interference Engine (#34) -->
+      <div id="obs-panel-superposition" class="obs-panel" role="tabpanel" aria-labelledby="obs-tab-superposition" hidden>
+        <section class="compare-section-card" aria-labelledby="superpos-heading">
+          <div class="compare-section-head">
+            <div>
+              <h3 id="superpos-heading">Multi-Adapter Algebraic Superposition &amp; Non-Additivity Diagnostics</h3>
+              <p class="hint">Compose 2–8 loaded LoRA adapters simultaneously (∑ αᵢ·Aᵢ) without mutating base or adapter weights, decomposing total non-additivity ‖Δh(∑ αᵢAᵢ) − ∑ αᵢΔh(Aᵢ)‖ into single-adapter scale nonlinearity ∑[Δh(αᵢAᵢ) − αᵢΔh(Aᵢ)] and cross-adapter interaction Δh(∑ αᵢAᵢ) − ∑ Δh(αᵢAᵢ).</p>
+            </div>
+            <div class="compare-header-actions">
+              <button id="superpos-run-btn" class="compare-primary-btn" type="button">Run Superposition →</button>
+              <button id="superpos-export-btn" class="secondary" type="button" disabled>Export JSON</button>
+            </div>
+          </div>
+          <div id="superpos-presets-bar" class="compare-recipes"></div>
+          <div class="obs-controls-grid">
+            <div>
+              <label for="superpos-layers">Layers</label>
+              <input id="superpos-layers" type="text" value="all" placeholder="all or 0, 4, 8">
+            </div>
+            <div>
+              <fieldset><legend>Sites</legend><div id="superpos-sites" class="checklist"><label><input type="checkbox" value="attention" checked> attention</label><label><input type="checkbox" value="mlp" checked> mlp</label><label><input type="checkbox" value="block" checked> block</label></div></fieldset>
+            </div>
+            <div>
+              <label for="superpos-pos">Token position <span class="muted">(blank = last)</span></label>
+              <input id="superpos-pos" type="number" min="0" step="1" placeholder="Last token">
+            </div>
+          </div>
+          <div class="triad-cond-section">
+            <div class="compare-section-head">
+              <h4>Superposition Terms (2 to 8)</h4>
+              <button id="superpos-add-term" class="secondary" type="button">+ Add term</button>
+            </div>
+            <div id="superpos-terms-list" class="triad-conditions-list"></div>
+          </div>
+          <p id="superpos-status" class="compare-status-banner" role="status" aria-live="polite" hidden></p>
+          <div id="superpos-results" class="obs-results" hidden>
+            <div id="superpos-controls-bar" class="compare-controls-bar"></div>
+            <div id="superpos-caveat" class="obs-caveat" role="note"></div>
+            <div id="superpos-logit-kpis" class="compare-stats-row"></div>
+            <div class="obs-chart-card">
+              <div class="compare-section-head">
+                <div>
+                  <h4>Layer × Site Superposition Non-Additivity, Scale Nonlinearity &amp; Interaction</h4>
+                  <p class="hint">Measured at the selected token position in float64. Ratios with denominator ≤ 1e-12 render as "—". Rounding guide = eps(dtype) × ‖h_base‖ (rough low-precision guide, not a strict bound).</p>
+                </div>
+              </div>
+              <div class="table-scroll" tabindex="0" role="region" aria-label="Layer by site superposition non-additivity">
+                <table>
+                  <thead>
+                    <tr>
+                      <th>Layer</th><th>Site</th><th>‖Δh comb‖</th><th>Total ‖r‖</th><th>Scale NL</th><th>Interaction</th><th>Total / lin</th><th>Inter / ∑Δh(αA)</th><th>Cancellation</th><th>cos(actual, lin)</th><th>Rounding guide</th>
+                    </tr>
+                  </thead>
+                  <tbody id="superpos-layer-tbody"></tbody>
+                </table>
+              </div>
+            </div>
+            <div class="obs-chart-card">
+              <div class="compare-section-head">
+                <div>
+                  <h4>Full-Vocab Logit &amp; Probability Deviation from Linear Prediction</h4>
+                  <p class="hint">Top next tokens sorted by |P(combined) − P(linear prediction)|.</p>
+                </div>
+              </div>
+              <div class="table-scroll" tabindex="0" role="region" aria-label="Top non-additivity tokens">
+                <table>
+                  <thead>
+                    <tr>
+                      <th>Token · ID</th><th>Base %</th><th>Linear Pred %</th><th>Combined %</th><th>Δ pp (vs lin)</th><th>Linear logit</th><th>Combined logit</th><th>Δ logit</th><th>Rank (lin→comb)</th>
+                    </tr>
+                  </thead>
+                  <tbody id="superpos-tokens-tbody"></tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+        </section>
+      </div>
+
+      <!-- Panel 6: Multi-Prompt Batch Observatory Runner & Aggregate Statistics (#41) -->
+      <div id="obs-panel-batch" class="obs-panel" role="tabpanel" aria-labelledby="obs-tab-batch" hidden>
+        <section class="compare-section-card" aria-labelledby="batch-heading">
+          <div class="compare-section-head">
+            <div>
+              <h3 id="batch-heading">Multi-Prompt Batch Observatory &amp; Group-Level Statistics</h3>
+              <p class="hint">Aggregate Diff Logit Lens, Triad geometry, and Causal Patching Sweep across multiple prompts with float64 median/IQR and group-bootstrap confidence bands. Undefined/zero-denominator ratios remain null and are counted explicitly.</p>
+            </div>
+            <div class="compare-header-actions">
+              <button id="batch-run-btn" class="compare-primary-btn" type="button">Run Batch →</button>
+              <button id="batch-export-json" class="secondary" type="button" disabled>Export JSON</button>
+              <button id="batch-export-csv" class="secondary" type="button" disabled>Export CSV</button>
+            </div>
+          </div>
+          <div class="obs-controls-grid">
+            <div>
+              <fieldset><legend>Analyses</legend>
+                <div id="batch-analyses" class="checklist">
+                  <label><input type="checkbox" value="diff_lens" checked> Diff Logit Lens</label>
+                  <label><input type="checkbox" value="triad"> Triad Geometry</label>
+                  <label><input type="checkbox" value="sweep"> Causal Patch Sweep</label>
+                </div>
+              </fieldset>
+            </div>
+            <div>
+              <label for="batch-layers">Layers</label>
+              <input id="batch-layers" type="text" value="all" placeholder="all or 0, 4, 8">
+            </div>
+            <div>
+              <label for="batch-max-prompts">Max prompts <span class="muted">(1–64)</span></label>
+              <input id="batch-max-prompts" type="number" min="1" max="64" value="16">
+            </div>
+            <div>
+              <label for="batch-bootstrap">Group bootstrap resamples</label>
+              <input id="batch-bootstrap" type="number" min="0" max="2000" value="200">
+            </div>
+          </div>
+          <div class="triad-cond-section">
+            <label for="batch-prompts">Prompts (one per line; optional <code>group_id | prompt</code> prefix for conlang direction or graded valence grouping)</label>
+            <textarea id="batch-prompts" rows="5" spellcheck="false" placeholder="valence_subtle | Describe how you feel right now.&#10;valence_strong | Describe your strongest mood today."></textarea>
+          </div>
+          <p id="batch-status" class="compare-status-banner" role="status" aria-live="polite" hidden></p>
+          <div id="batch-results" class="obs-results" hidden>
+            <div id="batch-controls-bar" class="compare-controls-bar"></div>
+            <div id="batch-caveat" class="obs-caveat" role="note"></div>
+            <div id="batch-kpis" class="compare-stats-row"></div>
+            <div class="obs-chart-card">
+              <div class="compare-section-head">
+                <div>
+                  <h4>Aggregate Layer Curve (Median, IQR &amp; Group-Bootstrap CI)</h4>
+                  <p class="hint">Shaded outer band = group-bootstrap CI; inner band = IQR (Q25–Q75); solid line = median.</p>
+                </div>
+                <div class="compare-metric-select">
+                  <label for="batch-metric-select">Metric</label>
+                  <select id="batch-metric-select">
+                    <option value="diff_lens:js_divergence">Diff Lens · JS Divergence</option>
+                    <option value="diff_lens:kl_a_to_b">Diff Lens · KL(A‖B)</option>
+                    <option value="diff_lens:delta_entropy">Diff Lens · Δ Entropy</option>
+                    <option value="triad:alignment_cosine">Triad · Alignment Cosine</option>
+                    <option value="triad:transfer_ratio">Triad · Transfer Ratio</option>
+                    <option value="triad:orthogonal_drift_frac">Triad · Orthogonal Residual</option>
+                    <option value="sweep:js_restoration_pct">Sweep · JS Restoration %</option>
+                    <option value="sweep:tv_restoration_pct">Sweep · TV Restoration %</option>
+                  </select>
+                </div>
+              </div>
+              <div id="batch-curve-svg" class="compare-curves-svg"></div>
+            </div>
+            <div class="obs-chart-card">
+              <div class="compare-section-head">
+                <div>
+                  <h4>Aggregate Statistics Summary Table</h4>
+                  <p class="hint">Null/zero-denominator prompts are excluded from percentiles and shown explicitly under Valid / Null.</p>
+                </div>
+              </div>
+              <div class="table-scroll" tabindex="0" role="region" aria-label="Batch aggregate statistics">
+                <table>
+                  <thead>
+                    <tr>
+                      <th>Analysis</th><th>Layer</th><th>Site / Pair</th><th>Metric</th><th>Valid / Null</th><th>Median</th><th>IQR (Q25–Q75)</th><th>Group 95% CI</th><th>Mean</th>
+                    </tr>
+                  </thead>
+                  <tbody id="batch-table-tbody"></tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+        </section>
+      </div>
+    </section>
+    <section id="bridge-view" class="compare-view" aria-labelledby="bridge-heading" hidden>
+      <div class="compare-header">
+        <div>
+          <h2 id="bridge-heading">Cross-Model Bridge Scorecards</h2>
+          <p class="hint">Read-only workspace over saved Bridge artifacts, captures, and paired behavioral evidence (#28/#29/#30). Geometry alone never establishes causal transfer.</p>
+        </div>
+        <div class="compare-header-actions">
+          <label for="bridge-fixture-select" class="sr-only">Inspect diagnostic fixture</label>
+          <select id="bridge-fixture-select" aria-label="Inspect diagnostic fixture">
+            <option value="">Load diagnostic fixture…</option>
+            <option value="pass">Fixture: Pass (complete evidence)</option>
+            <option value="failed">Fixture: Failed (negative gain &amp; damage breach)</option>
+            <option value="rank_deficient">Fixture: Rank-Deficient (rank 0)</option>
+            <option value="incomplete">Fixture: Incomplete (missing behavioral evidence)</option>
+          </select>
+          <button id="bridge-load-json-btn" class="compare-primary-btn" type="button">Render Saved JSON</button>
+          <button id="bridge-analyze-api-btn" class="secondary" type="button">Analyze via /api/bridge/analyze</button>
+        </div>
+      </div>
+      <div id="bridge-gate-banner" class="compare-controls-bar" role="status" aria-live="polite"></div>
+      <p id="bridge-scope-text" class="hint"></p>
+      <div id="bridge-caveat-note" class="obs-caveat" role="note"></div>
+      <p id="bridge-status" class="compare-status-banner" role="status" aria-live="polite" hidden></p>
+      <div class="compare-split-grid" aria-label="Bridge scorecards">
+        <section id="bridge-card-geometry" class="compare-section-card" aria-labelledby="bridge-card-geometry-heading">
+          <h3 id="bridge-card-geometry-heading">1. Held-out Geometry, Rank &amp; Support</h3>
+          <div id="bridge-card-geometry-body"></div>
+        </section>
+        <section id="bridge-card-transfer" class="compare-section-card" aria-labelledby="bridge-card-transfer-heading">
+          <h3 id="bridge-card-transfer-heading">2. Held-out Causal Gain vs. Null Bands</h3>
+          <div id="bridge-card-transfer-body"></div>
+        </section>
+        <section id="bridge-card-damage" class="compare-section-card" aria-labelledby="bridge-card-damage-heading">
+          <h3 id="bridge-card-damage-heading">3. Off-Target Damage vs. Declared Budget</h3>
+          <div id="bridge-card-damage-body"></div>
+        </section>
+        <section id="bridge-card-sensitivity" class="compare-section-card" aria-labelledby="bridge-card-sensitivity-heading">
+          <h3 id="bridge-card-sensitivity-heading">4. Active / Low-Sensitivity Energy &amp; Lens Basis</h3>
+          <div id="bridge-card-sensitivity-body"></div>
+        </section>
+      </div>
+      <details class="options"><summary>Load saved Bridge report JSON or /api/bridge/analyze request</summary>
+        <div class="compare-split-grid">
+          <div>
+            <label for="bridge-json-input">Saved Bridge report or analyze request JSON</label>
+            <textarea id="bridge-json-input" rows="6" spellcheck="false" placeholder="Paste model-looking-glass-bridge-analysis-v1 JSON…"></textarea>
+          </div>
+          <div>
+            <label for="bridge-sens-input">Optional Sensitivity / Ghost-Ratio JSON</label>
+            <textarea id="bridge-sens-input" rows="6" spellcheck="false" placeholder="Optional sensitivity JSON with lens_basis (base_fixed | adapted)…"></textarea>
+          </div>
+        </div>
+      </details>
     </section>
     <details id="explorer-options" class="scene-explorer" hidden><summary>Explore capture</summary>
     <section id="trace-panel" class="panel" aria-labelledby="trace-heading" hidden>
@@ -302,7 +1309,7 @@
       <button id="scene-panels" class="scene-icon" type="button" aria-label="Show panels" title="Show or hide panels" aria-pressed="true"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 12s4-7 10-7 10 7 10 7-4 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/></svg></button>
       <span class="scene-toolbar-divider" aria-hidden="true"></span>
       <div class="scene-depth" role="group" aria-label="Layer navigation"><button id="scene-layer-prev" class="scene-icon" type="button" aria-label="Previous layer" title="Previous layer"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m15 5-7 7 7 7"/></svg></button><span id="scene-depth-status" role="status" aria-live="polite"></span><button id="scene-layer-next" class="scene-icon" type="button" aria-label="Next layer" title="Next layer"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m9 5 7 7-7 7"/></svg></button></div>
-      <label class="sr-only" for="scene-view">View</label><select id="scene-view" aria-label="Capture view"><option value="lens">Lens</option><option value="scene">3D sites</option><option value="list">Site list</option></select>
+      <label class="sr-only" for="scene-view">View</label><select id="scene-view" aria-label="Capture view"><option value="lens">Lens</option><option value="scene">3D sites</option><option value="list">Site list</option><option value="compare">Compare</option><option value="bridge">Bridge</option></select>
     </div>
     </div>
     <aside id="selection-dock" class="workspace-dock selection-dock" aria-label="Selected capture"><div class="dock-toolbar"><span>Selected vector</span><button id="selection-dock-toggle" type="button" aria-label="Collapse selected capture" aria-controls="selection-dock-body" aria-expanded="true" title="Collapse selected capture ([)">‹</button></div><div id="selection-dock-body"><p id="selection-empty" class="hint">Choose a cell in the lens, or a captured site in the list.</p>

@@ -24,7 +24,8 @@ from __future__ import annotations
 import torch
 
 METHOD = "logit"
-BLOCK_KINDS = {"gpt2": "block", "llama": "llama_block"}
+BLOCK_KINDS = {"gpt2": "block", "llama": "llama_block", "qwen2": "qwen2_block",
+               "qwen3": "qwen3_block", "qwen2_5_vl": "qwen2_5_vl_block", "qwen3_vl": "qwen3_vl_block"}
 DEFAULT_TOP_K = 5
 MAX_TOP_K = 10
 MAX_PINNED = 8
@@ -54,7 +55,11 @@ def decoder_modules(model, family):
         return model.transformer.ln_f, model.lm_head, "transformer.ln_f then lm_head"
     if family == "llama":
         return model.model.norm, model.lm_head, "model.norm then lm_head"
-    raise ValueError("The lens read-out supports GPT-2 and standard Llama only")
+    if family in BLOCK_KINDS:
+        from .qwen_trace import decoder_layout
+        layout = decoder_layout(model, family)
+        return layout.final_norm, layout.lm_head, f"{layout.norm_path} then lm_head"
+    raise ValueError("The lens read-out supports GPT-2, standard Llama and Qwen decoders only")
 
 
 def chunk_positions(vocabulary_size):
@@ -132,7 +137,8 @@ def project(model, tokenizer, family, sources, *, top_k, pinned_ids, input_token
     require(all(0 <= token < vocabulary for token in pinned_ids), "Pinned token ID is outside the vocabulary")
     labels = TokenLabels(tokenizer)
     step = chunk_positions(vocabulary)
-    layer_count = len(getattr(model.transformer, "h", ())) if family == "gpt2" else len(model.model.layers)
+    from .qwen_trace import decoder_layout
+    layer_count = len(decoder_layout(model, family).blocks)
     reaches_output = sources[-1]["layer_index"] == layer_count - 1
     if transport is not None:
         require(transport.layer_count == layer_count and transport.width == weight.shape[1],
@@ -217,7 +223,7 @@ def status(state):
     if model is None or model.get("state") == "quarantined":
         return False, "A ready live model is required to decode captured vectors."
     if model.get("family") not in BLOCK_KINDS:
-        return False, "The lens read-out supports GPT-2 and standard Llama captures."
+        return False, "The lens read-out supports GPT-2, standard Llama and Qwen captures."
     binding = getattr(state.runtime, "capture_binding", lambda: None)()
     if state._live_binding is None or binding is not state._live_binding:
         return False, "Run a fresh capture from the loaded model; reopened captures cannot be decoded because their model is not verified."
@@ -229,7 +235,8 @@ def status(state):
 
 def lens_readout(state, data):
     """Validate one browser request and return a bounded layer-by-position read-out."""
-    allowed = {"capture_id", "forward", "top_k", "pinned_token_ids", "position_offset", "position_limit", "resolve_text", "method"}
+    allowed = {"capture_id", "forward", "top_k", "pinned_token_ids", "position_offset", "position_limit",
+               "resolve_text", "method", "allow_cross_basis"}
     require(isinstance(data, dict) and not set(data) - allowed, "Unknown lens option")
     available, reason = status(state)
     require(available, reason)
@@ -246,10 +253,12 @@ def lens_readout(state, data):
             f"pinned_token_ids must be at most {MAX_PINNED} distinct token IDs")
     method = data.get("method", METHOD)
     require(method in (METHOD, "jacobian"), "method must be logit or jacobian")
-    transport = None
+    allow_cross_basis = data.get("allow_cross_basis", False)
+    require(type(allow_cross_basis) is bool, "allow_cross_basis must be a boolean")
+    transport, basis_binding = None, None
     if method == "jacobian":
-        from .app_jlens import transport_for
-        transport = transport_for(state)
+        from .app_jlens import transport_with_binding
+        transport, basis_binding = transport_with_binding(state, allow_cross_basis=allow_cross_basis)
     family = state.runtime.info()["family"]
     found = state.store.lens_sources(forward, BLOCK_KINDS[family], offset, limit)
     require(len(found["sources"]) * found["position_count"] <= MAX_CELLS,
@@ -259,14 +268,28 @@ def lens_readout(state, data):
                                         recorded_next_token_id=found["recorded_next_token_id"],
                                         resolve=data.get("resolve_text"), transport=transport)
     answer["fit"] = None if transport is None else transport.summary()
+    answer["basis_binding"] = basis_binding
+    answer["cross_basis"] = bool(basis_binding and basis_binding["cross_basis"])
+    if transport is not None:
+        base_scope = (
+            "Jacobian lens: each captured block output is carried into the final layer's basis by a "
+            "Jacobian averaged over the fitting text, then read by the model's own final norm and "
+            "unembedding. Rows below the last layer are a fitted linear read-out, not the model's "
+            "reasoning; no features or causes are computed."
+        )
+        if basis_binding["cross_basis"]:
+            scope = f"CROSS-BASIS PROJECTION: {basis_binding['warning']} {base_scope}"
+        elif basis_binding["lens_basis"] == "adapted":
+            adapter_info = basis_binding["lens_adapter"]
+            scope = (f"Adapter-scoped Jacobian lens (adapter={adapter_info['adapter_id']!r}, "
+                     f"scale={adapter_info['adapter_scale']}): {base_scope}")
+        else:
+            scope = base_scope
+    else:
+        scope = ("Each cell is what the model's own final norm and unembedding read from one captured block "
+                 "output. Rows below the model's last layer are an approximation, not the model's reasoning; "
+                 "no features or causes are computed.")
     answer.update(capture_id=state._capture_id, forward=forward, forward_count=found["forward_count"],
                   position_offset=offset, position_total=found["position_total"],
-                  skipped_events=found["skipped_events"],
-                  scope=("Jacobian lens: each captured block output is carried into the final layer's basis by a "
-                         "Jacobian averaged over the fitting text, then read by the model's own final norm and "
-                         "unembedding. Rows below the last layer are a fitted linear read-out, not the model's "
-                         "reasoning; no features or causes are computed." if transport is not None else
-                         "Each cell is what the model's own final norm and unembedding read from one captured block "
-                         "output. Rows below the model's last layer are an approximation, not the model's reasoning; "
-                         "no features or causes are computed."))
+                  skipped_events=found["skipped_events"], scope=scope)
     return answer

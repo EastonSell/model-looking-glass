@@ -144,7 +144,7 @@ button,summary,.status-text,.source-readable,.answer{overflow-wrap:anywhere}
 .scene-toolbar-divider{width:1px;height:24px;margin:0 3px;background:var(--line)}
 .scene-depth{display:flex;align-items:center;min-width:0;max-width:100%;gap:1px}
 #scene-depth-status{max-width:110px;overflow-wrap:anywhere;color:var(--muted);font:400 11px/1.4 var(--mono)}
-.scene-toolbar select{width:auto;max-width:72px;min-height:34px;font-size:11px;padding:4px}
+.scene-toolbar select{width:auto;max-width:104px;min-height:34px;font-size:11px;padding:4px}
 @media(max-width:390px){.scene-toolbar{max-width:calc(100% - 8px)}.scene-toolbar-divider{display:none}.scene-depth{flex-basis:auto}}
 #scene-canvas canvas:focus-visible{outline:2px solid var(--selected);outline-offset:-3px}
 

@@ -2,6 +2,8 @@
 import inspect
 import torch
 
+from .qwen_trace import text_config
+
 MAX_CONTEXT = 32768
 MAX_OUTPUT = 1024
 MAX_MESSAGES = 1025
@@ -9,7 +11,7 @@ MAX_CHARACTERS = 1024 * 1024
 
 
 def context_limit(model):
-    config = model.config
+    config = text_config(model.config)
     value = getattr(config, 'max_position_embeddings', None) or getattr(config, 'n_positions', None)
     if type(value) is not int or value < 2:
         raise ValueError('Chat requires a known positive model context limit')
@@ -72,7 +74,7 @@ def prepare_chat(model, tokenizer, messages, settings, device):
         ids = encoded['input_ids']
         if ids.ndim != 2 or ids.shape[0] != 1 or not ids.numel():
             raise ValueError('Tokenizer must produce one nonempty input sequence')
-        if bool((ids < 0).any()) or bool((ids >= model.config.vocab_size).any()):
+        if bool((ids < 0).any()) or bool((ids >= text_config(model.config).vocab_size).any()):
             raise ValueError('Tokenizer IDs exceed checkpoint vocabulary')
         if ids.shape[1] + output <= context:
             break
@@ -88,13 +90,13 @@ def prepare_chat(model, tokenizer, messages, settings, device):
 
 def estimated_chat_bytes(model, prepared):
     """KV cache plus conservative visible workspace, not an exact allocator peak."""
-    config = model.config
+    config = text_config(model.config)
     context = prepared['context_tokens']
     width = getattr(config, 'hidden_size', None) or config.n_embd
     heads = getattr(config, 'num_attention_heads', None) or config.n_head
     layers = getattr(config, 'num_hidden_layers', None) or config.n_layer
     kv_heads = getattr(config, 'num_key_value_heads', heads)
-    head_dim = getattr(config, 'head_dim', width // heads)
+    head_dim = getattr(config, 'head_dim', None) or width // heads
     size = next(model.parameters()).element_size()
     kv = 2 * layers * kv_heads * head_dim * context * size
     # Single response logits where supported. Legacy models can emit full prompt logits.
@@ -118,7 +120,7 @@ def generate_chat(model, tokenizer, prepared, device):
     for name in ('bos_token_id', 'eos_token_id', 'pad_token_id'):
         value = getattr(model.generation_config, name, None)
         values = value if type(value) is list else [value]
-        if value is not None and (not values or any(type(token) is not int or not 0 <= token < model.config.vocab_size for token in values)):
+        if value is not None and (not values or any(type(token) is not int or not 0 <= token < text_config(model.config).vocab_size for token in values)):
             raise ValueError('Generation special token IDs exceed checkpoint vocabulary')
         special[name] = value
     if tokenizer.pad_token_id is not None:

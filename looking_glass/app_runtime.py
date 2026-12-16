@@ -16,6 +16,8 @@ import uuid
 
 import torch
 
+from .qwen_trace import QWEN_FAMILIES, QWEN_VL_FAMILIES, text_config
+
 
 TOKEN_LABEL_CHARACTERS = 512
 TOKEN_LABEL_BYTES = 256 * 1024
@@ -68,6 +70,10 @@ FAMILIES = {
     "gpt2": {"architecture": "GPT2LMHeadModel", "config": "GPT2Config", "task": "text-generation", "targets": ("attn", "mlp", "block")},
     "distilbert": {"architecture": "DistilBertForMaskedLM", "config": "DistilBertConfig", "task": "fill-mask", "targets": ("attention", "ffn", "block")},
     "t5": {"architecture": "T5ForConditionalGeneration", "config": "T5Config", "task": "text-to-text", "targets": ("self_attention", "feed_forward", "block")},
+    "qwen2": {"architecture": "Qwen2ForCausalLM", "config": "Qwen2Config", "task": "text-generation", "targets": ("attention", "mlp", "block")},
+    "qwen3": {"architecture": "Qwen3ForCausalLM", "config": "Qwen3Config", "task": "text-generation", "targets": ("attention", "mlp", "block")},
+    "qwen2_5_vl": {"architecture": "Qwen2_5_VLForConditionalGeneration", "config": "Qwen2_5_VLConfig", "task": "text-generation", "targets": ("attention", "mlp", "block")},
+    "qwen3_vl": {"architecture": "Qwen3VLForConditionalGeneration", "config": "Qwen3VLConfig", "task": "text-generation", "targets": ("attention", "mlp", "block")},
     "vit": {"architecture": "ViTForImageClassification", "config": "ViTConfig", "task": "image-classification", "targets": ("attention", "intermediate", "block")},
 }
 DEFAULTS = {"targets": "auto", "layers": None, "max_new_tokens": 8,
@@ -77,12 +83,21 @@ DEFAULTS = {"targets": "auto", "layers": None, "max_new_tokens": 8,
             "max_logits_bytes": 128 * 1024 * 1024}
 
 
-CUDA_FAMILIES = ("gpt2", "t5", "distilbert", "vit", "llama")
+CAUSAL_FAMILIES = ("gpt2", "llama") + QWEN_FAMILIES
+CUDA_FAMILIES = ("gpt2", "t5", "distilbert", "vit", "llama") + QWEN_FAMILIES
+CAPTURE_DTYPES = {"float32": torch.float32, "bfloat16": torch.bfloat16, "float16": torch.float16}
 DEFAULT_VRAM_BYTES = 2 * 1024**3
 
 
-def _load_dtype(device, mode):
-    if device.type != "cuda" or mode != "chat":
+def _load_dtype(device, mode, family=None, requested=None):
+    if requested not in (None, "auto"):
+        if type(requested) is not str or requested not in CAPTURE_DTYPES:
+            raise ValueError("dtype must be auto, float32, bfloat16 or float16")
+        if mode == "capture" and family not in QWEN_FAMILIES and requested != "float32":
+            raise ValueError("reduced-precision capture is available for Qwen models only")
+        return CAPTURE_DTYPES[requested]
+    # Qwen research checkpoints are 1.7B-3B; native half precision fits 16 GB GPUs.
+    if device.type != "cuda" or (mode != "chat" and family not in QWEN_FAMILIES):
         return torch.float32
     # Check native support on the selected device, excluding slow BF16 emulation.
     with torch.cuda.device(device):
@@ -316,6 +331,8 @@ class LocalModelRuntime:
         self._device = torch.device("cpu")
         self._vram_limit = None
         self._active_cuda_limit = None
+        from .app_adapters import AdapterManager
+        self.adapters = AdapterManager()
 
     @staticmethod
     def _inspect_files(path):
@@ -327,11 +344,14 @@ class LocalModelRuntime:
         config = _json(root / "config.json")
         family = config.get("model_type")
         if type(family) is not str or family not in FAMILIES:
-            raise ValueError("unsupported architecture; this version supports GPT-2, DistilBERT masked LM, T5, ViT classifier and standard default/static-Llama3 RoPE Llama only")
+            raise ValueError("unsupported architecture; this version supports GPT-2, DistilBERT masked LM, T5, ViT classifier, standard default/static-Llama3 RoPE Llama, Qwen2, Qwen3, Qwen2.5-VL (text) and Qwen3-VL (text) only")
         spec = FAMILIES[family]
         if family == "llama":
             from .llama_trace import validate_llama_config
             validate_llama_config(config)
+        if family in QWEN_FAMILIES:
+            from .qwen_trace import validate_qwen_config
+            validate_qwen_config(config)
         if config.get("auto_map") or config.get("quantization_config"):
             raise ValueError("custom remote code and quantized checkpoints are unsupported")
         architectures = config.get("architectures")
@@ -393,7 +413,8 @@ class LocalModelRuntime:
         tokenizer_config = _json(root / "tokenizer_config.json") if (root / "tokenizer_config.json").exists() else {}
         allowed_classes = {"llama": {"LlamaTokenizer", "LlamaTokenizerFast", "GPT2Tokenizer", "GPT2TokenizerFast"}, "gpt2": {"GPT2Tokenizer", "GPT2TokenizerFast"},
             "distilbert": {"DistilBertTokenizer", "DistilBertTokenizerFast", "BertTokenizer", "BertTokenizerFast"},
-            "t5": {"T5Tokenizer", "T5TokenizerFast"}, "vit": set()}
+            "t5": {"T5Tokenizer", "T5TokenizerFast"}, "vit": set(),
+            **{name: {"Qwen2Tokenizer", "Qwen2TokenizerFast"} for name in QWEN_FAMILIES}}
         for metadata in (tokenizer_config, inspected["config"]):
             named_class = metadata.get("tokenizer_class")
             if named_class is not None and (type(named_class) is not str or named_class not in allowed_classes[family] | {"PreTrainedTokenizerFast", "TokenizersBackend"}):
@@ -449,7 +470,8 @@ class LocalModelRuntime:
         merges = Path(checked_paths.get("merges", checked_paths.get("merges_file", root / "merges.txt")))
         if named_class in ("PreTrainedTokenizerFast", "TokenizersBackend"):
             has_legacy = False
-        elif named_class in ("GPT2Tokenizer", "GPT2TokenizerFast") or (named_class is None and family == "gpt2"):
+        elif (named_class in ("GPT2Tokenizer", "GPT2TokenizerFast", "Qwen2Tokenizer", "Qwen2TokenizerFast")
+                or (named_class is None and family in ("gpt2",) + QWEN_FAMILIES)):
             has_legacy = (inline_vocab or (vocab or root / "vocab.json").is_file()) and (inline_merges or merges.is_file())
         elif named_class in ("BertTokenizer", "BertTokenizerFast", "DistilBertTokenizer", "DistilBertTokenizerFast") or (named_class is None and family == "distilbert"):
             has_legacy = inline_vocab or (vocab or root / "vocab.txt").is_file()
@@ -481,6 +503,7 @@ class LocalModelRuntime:
         if total > 128 * 1024**2:
             raise ValueError("aggregate tokenizer/processor input assets exceed 128 MiB")
         config = getattr(transformers, FAMILIES[family]["config"]).from_dict(inspected["config"])
+        config = text_config(config)
         try:
             if family == "vit":
                 processor = transformers.ViTImageProcessor.from_pretrained(str(root), local_files_only=True)
@@ -493,7 +516,11 @@ class LocalModelRuntime:
                     raise ValueError("ViT requires matching bounded RGB model/processor dimensions (processed input <=16 MiB)")
                 return None, processor, {"kind": "image_processor", "class": type(processor).__name__,
                     "image_size": list(dimensions), "asset_bytes": total}
-            tokenizer = transformers.AutoTokenizer.from_pretrained(str(root), local_files_only=True,
+            # AutoTokenizer overrides a declared generic class for qwen2 and then
+            # tokenizes with the wrong backend; honor the declaration instead.
+            loader = (transformers.PreTrainedTokenizerFast if family in QWEN_FAMILIES
+                      and named_class in ("PreTrainedTokenizerFast", "TokenizersBackend") else transformers.AutoTokenizer)
+            tokenizer = loader.from_pretrained(str(root), local_files_only=True,
                 trust_remote_code=False, use_fast=True, **checked_paths)
             if not tokenizer.is_fast:
                 raise ValueError("matching fast tokenizer required")
@@ -509,9 +536,15 @@ class LocalModelRuntime:
             if family == "t5" and (type(config.decoder_start_token_id) is not int
                     or not 0 <= config.decoder_start_token_id < config.vocab_size):
                 raise ValueError("T5 requires a valid decoder start token ID")
-            return tokenizer, None, {"kind": "fast_tokenizer", "class": type(tokenizer).__name__,
+            processor = None
+            input_extra = {}
+            if family == "qwen2_5_vl" and (root / "preprocessor_config.json").is_file():
+                image_processor = transformers.Qwen2VLImageProcessor.from_pretrained(str(root), local_files_only=True)
+                processor = image_processor
+                input_extra = {"image_processor": type(image_processor).__name__, "image_input_supported": True}
+            return tokenizer, processor, {"kind": "fast_tokenizer", "class": type(tokenizer).__name__,
                 "vocabulary_entries": len(vocabulary), "maximum_token_id": max(vocabulary.values()),
-                "model_vocabulary_size": config.vocab_size, "asset_bytes": total}
+                "model_vocabulary_size": config.vocab_size, "asset_bytes": total, **input_extra}
         except Exception as error:
             if isinstance(error, (MemoryError, torch.OutOfMemoryError)) or (isinstance(error, RuntimeError) and "out of memory" in str(error).lower()) or (isinstance(error, OSError) and error.errno == 12):
                 raise
@@ -604,6 +637,7 @@ class LocalModelRuntime:
 
     def _retire_current(self):
         self._capture_binding = None
+        self.adapters.clear()
         if self._quarantined:
             raise RuntimeError("model owner is quarantined; restart the local app")
         if self.model is not None and self._device.type == "cuda":
@@ -690,7 +724,7 @@ class LocalModelRuntime:
                 self._quarantine()
                 raise
 
-    def load(self, path, device="auto", max_vram_bytes=None, mode="capture"):
+    def load(self, path, device="auto", max_vram_bytes=None, mode="capture", dtype=None):
         import transformers
         with self._lock:
             if self._quarantined:
@@ -699,10 +733,10 @@ class LocalModelRuntime:
             selected, reason = self._select_device(device, inspected["family"])
             if mode not in ("auto", "chat", "capture"):
                 raise ValueError("mode must be auto, chat or capture")
-            resolved_mode = ("chat" if inspected["family"] in ("gpt2", "llama") else "capture") if mode == "auto" else mode
-            if resolved_mode == "chat" and inspected["family"] not in ("gpt2", "llama"):
-                raise ValueError("Chat mode supports GPT-2 and Llama causal models only")
-            dtype = _load_dtype(selected, resolved_mode)
+            resolved_mode = ("chat" if inspected["family"] in CAUSAL_FAMILIES else "capture") if mode == "auto" else mode
+            if resolved_mode == "chat" and inspected["family"] not in CAUSAL_FAMILIES:
+                raise ValueError("Chat mode supports GPT-2, Llama and Qwen causal models only")
+            dtype = _load_dtype(selected, resolved_mode, inspected["family"], dtype)
             dtype_name = str(dtype).removeprefix("torch.")
             dtype_bytes = torch.empty((), dtype=dtype).element_size()
             weight_estimate = inspected["estimated_float32_weight_bytes"] * dtype_bytes // 4
@@ -739,13 +773,17 @@ class LocalModelRuntime:
             if inspected["family"] == "t5":
                 from .t5_compat import validate_t5_checkpoint_contract
                 validate_t5_checkpoint_contract(model, inspected["config"])
-            model = model.to(device="cpu", dtype=dtype).eval()
+            # Weights already have this dtype. Casting the whole module again would
+            # also round Qwen's float32 rotary frequency buffers.
+            placement = {} if inspected["family"] in QWEN_FAMILIES else {"dtype": dtype}
+            model = model.to(device="cpu", **placement).eval()
             model.requires_grad_(False)
             self.model, self.tokenizer, self.processor = model, tokenizer, processor
             self._device = selected
             self._vram_limit = max_vram_bytes if selected.type == "cuda" else None
             family = inspected["family"]
             if family == "gpt2": depths = {"transformer": len(model.transformer.h)}
+            elif family in QWEN_FAMILIES: depths = {"decoder": text_config(model.config).num_hidden_layers}
             elif family == "llama": depths = {"decoder": len(model.model.layers)}
             elif family == "distilbert": depths = {"encoder": len(model.distilbert.transformer.layer)}
             elif family == "t5": depths = {"encoder": len(model.encoder.block), "decoder": len(model.decoder.block)}
@@ -755,7 +793,7 @@ class LocalModelRuntime:
                               device_selection_reason=reason, dtype=dtype_name, mode=resolved_mode, state="loading", stack_layers=depths,
                               capture_device="cpu" if resolved_mode == "capture" else None, max_vram_bytes=self._vram_limit, execution_numerics=self._numerics(dtype_name),
                               identity_note="Local directory and configuration labels, not a cryptographic checkpoint fingerprint or execution attestation.",
-                              config_summary={key: value for key, value in model.config.to_dict().items() if key in ("model_type", "architectures", "vocab_size", "n_positions", "n_embd", "n_layer", "n_head", "dim", "hidden_dim", "n_layers", "n_heads", "max_position_embeddings", "d_model", "d_ff", "num_layers", "num_decoder_layers", "num_heads", "hidden_size", "intermediate_size", "num_hidden_layers", "num_attention_heads", "num_key_value_heads", "head_dim", "rope_theta", "rope_scaling", "image_size", "patch_size", "num_channels", "num_labels")},
+                              config_summary={key: value for key, value in {**model.config.to_dict(), **(text_config(model.config).to_dict() if family in QWEN_VL_FAMILIES else {})}.items() if key in ("model_type", "architectures", "vocab_size", "n_positions", "n_embd", "n_layer", "n_head", "dim", "hidden_dim", "n_layers", "n_heads", "max_position_embeddings", "d_model", "d_ff", "num_layers", "num_decoder_layers", "num_heads", "hidden_size", "intermediate_size", "num_hidden_layers", "num_attention_heads", "num_key_value_heads", "head_dim", "rope_theta", "rope_scaling", "image_size", "patch_size", "num_channels", "num_labels")},
                               layers=list(range(max(depths.values()))),
                               parameter_bytes=sum(p.numel() * p.element_size() for p in model.parameters()),
                               registered_buffer_bytes=sum(b.numel() * b.element_size() for b in model.buffers()),
@@ -769,7 +807,7 @@ class LocalModelRuntime:
                         load_admission = _cuda_admit(selected,
                             max(estimated, weight_estimate, self._info["parameter_bytes"])
                             + self._info["registered_buffer_bytes"], telemetry["effective_limit_bytes"])
-                        model.to(device=selected, dtype=dtype)
+                        model.to(device=selected, **placement)
                     self._info["gpu_memory"] = {**telemetry, "admission": load_admission, "operation": "model load"}
                 except BaseException:
                     self._quarantine()
@@ -796,7 +834,8 @@ class LocalModelRuntime:
             prepared = prepare_chat(self.model, self.tokenizer, messages, settings, self._device)
             if self._device.type != "cuda":
                 try:
-                    return generate_chat(self.model, self.tokenizer, prepared, self._device)
+                    with self._active_adapter():
+                        return generate_chat(self.model, self.tokenizer, prepared, self._device)
                 except BaseException:
                     self._quarantine()
                     raise
@@ -814,7 +853,8 @@ class LocalModelRuntime:
                             shorter = {**settings, "context_tokens": prepared["context_tokens"] // 2}
                             prepared = prepare_chat(self.model, self.tokenizer, messages, shorter, self._device)
                     try:
-                        result = generate_chat(self.model, self.tokenizer, prepared, self._device)
+                        with self._active_adapter():
+                            result = generate_chat(self.model, self.tokenizer, prepared, self._device)
                     except BaseException:
                         self._quarantine()
                         raise
@@ -843,10 +883,12 @@ class LocalModelRuntime:
     def _settings(self, settings):
         if type(settings) is not dict or any(type(key) is not str for key in settings):
             raise ValueError("settings must be an object with string keys")
-        unknown = set(settings) - set(DEFAULTS)
+        unknown = set(settings) - set(DEFAULTS) - {"vision_layers", "capture_vision_merger"}
         if unknown:
             raise ValueError("unknown runtime settings: " + ", ".join(sorted(unknown)))
         opts = {**DEFAULTS, **settings}
+        vision_layers = opts.pop("vision_layers", ())
+        capture_vision_merger = opts.pop("capture_vision_merger", False)
         for key in DEFAULTS:
             if key not in ("targets", "layers"):
                 _positive(opts[key], key)
@@ -872,6 +914,20 @@ class LocalModelRuntime:
                 or len(set(layers)) != len(layers)):
             raise ValueError("layers must be all or distinct valid layer indices")
         opts["layers"] = tuple(sorted(layers))
+        if vision_layers is None:
+            vision_layers = ()
+        if type(vision_layers) not in (list, tuple):
+            raise ValueError("vision_layers must be a list or tuple of vision block indices")
+        if type(capture_vision_merger) is not bool:
+            raise ValueError("capture_vision_merger must be a boolean")
+        if (vision_layers or capture_vision_merger) and family != "qwen2_5_vl":
+            raise ValueError("vision_layers and capture_vision_merger are supported for qwen2_5_vl only")
+        if family == "qwen2_5_vl" and vision_layers:
+            v_depth = len(self.model.model.visual.blocks)
+            if any(type(x) is not int or not 0 <= x < v_depth for x in vision_layers) or len(set(vision_layers)) != len(vision_layers):
+                raise ValueError("vision_layers must be distinct valid vision-block indices")
+        opts["vision_layers"] = tuple(sorted(vision_layers))
+        opts["capture_vision_merger"] = capture_vision_merger
         return opts
 
     def _text_inputs(self, prompt, opts):
@@ -884,13 +940,15 @@ class LocalModelRuntime:
             raise ValueError("tokenizer must produce one nonempty input sequence")
         if ids.shape[1] > opts["max_input_tokens"]:
             raise ValueError("prompt exceeds max_input_tokens; no truncation was performed")
-        if bool((ids < 0).any()) or bool((ids >= self.model.config.vocab_size).any()):
+        if bool((ids < 0).any()) or bool((ids >= text_config(self.model.config).vocab_size).any()):
             raise ValueError("tokenizer IDs exceed checkpoint vocabulary")
         return ids.to(torch.int64), encoded.get("attention_mask", torch.ones_like(ids)).to(torch.int64)
 
-    def _estimate(self, opts, length, steps, image_tokens=0):
-        family, config = self._info["family"], self.model.config
+    def _estimate(self, opts, length, steps, image_tokens=0, *, vision_patches=0, vision_merged_tokens=0):
+        family, config = self._info["family"], text_config(self.model.config)
         layers, roles = opts["layers"], opts["targets"]
+        vision_workspace = 0
+        vision_capture_transient = 0
         if family == "gpt2":
             events = len(layers) * len(roles) * steps
             values = len(layers) * len(roles) * sum(length + i for i in range(steps)) * config.n_embd
@@ -898,7 +956,8 @@ class LocalModelRuntime:
             gpu_capture = boundary
             context = length + steps - 1
             workspace = 3 * config.n_head * context * context * 4 + 4 * context * (config.n_inner or 4 * config.n_embd) * 4
-        elif family == "llama":
+        elif family == "llama" or family in QWEN_FAMILIES:
+            head_dim = getattr(config, "head_dim", None) or config.hidden_size // config.num_attention_heads
             events = len(layers) * len(roles) * steps
             values = len(layers) * len(roles) * sum(length+i for i in range(steps)) * config.hidden_size
             context = length + steps - 1
@@ -906,7 +965,35 @@ class LocalModelRuntime:
             gpu_capture = len(layers) * len(roles) * boundary
             workspace = (3 * config.num_attention_heads * context * context * 4
                 + 6 * context * config.intermediate_size * 4
-                + 4 * context * ((config.num_attention_heads + 2 * config.num_key_value_heads) * config.head_dim + config.hidden_size) * 4)
+                + 4 * context * ((config.num_attention_heads + 2 * config.num_key_value_heads) * head_dim + config.hidden_size) * 4)
+            if family == "qwen2_5_vl" and vision_patches > 0:
+                v_cfg = self.model.config.vision_config
+                v_hidden = int(v_cfg.hidden_size)
+                v_inter = int(v_cfg.intermediate_size)
+                v_heads = int(v_cfg.num_heads)
+                v_out_hidden = int(getattr(v_cfg, "out_hidden_size", config.hidden_size))
+                v_layers = opts.get("vision_layers", ())
+                v_merger = bool(opts.get("capture_vision_merger", False))
+                v_events_per_step = len(v_layers) + int(v_merger)
+                v_values_per_step = (
+                    len(v_layers) * vision_patches * v_hidden
+                    + int(v_merger) * vision_merged_tokens * v_out_hidden
+                )
+                events += v_events_per_step * steps
+                values += v_values_per_step * steps
+                if v_layers:
+                    boundary = max(boundary, vision_patches * v_hidden * 4)
+                if v_merger:
+                    boundary = max(boundary, vision_merged_tokens * v_out_hidden * 4)
+                vision_capture_transient = v_values_per_step * 4
+                vision_workspace = (
+                    3 * v_heads * vision_patches * vision_patches * 4
+                    + 6 * vision_patches * v_inter * 4
+                    + 4 * vision_patches * v_hidden * 4
+                    + vision_merged_tokens * v_out_hidden * 4
+                )
+                gpu_capture += vision_capture_transient
+                workspace += vision_workspace
         elif family == "distilbert":
             events = len(layers) * len(roles) * length
             values = events * config.dim
@@ -932,31 +1019,195 @@ class LocalModelRuntime:
                     "estimated_gpu_capture_transient_bytes": gpu_capture,
                     "estimated_visible_workspace_bytes": workspace,
                     "note": "Capture event/byte totals cover requested full-length forwards; EOS may stop earlier. GPU workspace/transient numbers are planning estimates, not exact peaks or guaranteed bounds. Model/logits, temporary copies, Python metadata and external allocations are additional."}
+        if vision_patches > 0:
+            estimate["estimated_vision_workspace_bytes"] = vision_workspace
+            estimate["estimated_vision_capture_transient_bytes"] = vision_capture_transient
         if events > opts["max_events"] or values * 4 > opts["max_trace_bytes"]:
             raise ValueError(f"full requested capture exceeds budget: up to {events} events / {values * 4} bytes; select fewer hooks, shorter input/output, or explicitly raise limits")
         if boundary > opts["max_tensor_bytes"]:
             raise ValueError("selected boundary tensor exceeds max_tensor_bytes")
         return estimate
 
+    def _active_adapter(self):
+        """Scoped hooks for the active adapter; a no-op when the base is active."""
+        return self.adapters.applied(
+            self.model, self.adapters.active_id, self.adapters.active_scale,
+            rank_slice=self.adapters.active_rank_slice,
+        )
+
+    def _require_adapter_base(self):
+        if self._quarantined:
+            raise RuntimeError("model owner is quarantined; restart the local app")
+        if self.model is None:
+            raise ValueError("load a base model first")
+        if self._info["family"] not in CAUSAL_FAMILIES:
+            raise ValueError("LoRA adapters support GPT-2, Llama, Qwen2, Qwen3 and Qwen2.5-VL models only")
+
+    def adapter_state(self):
+        with self._lock:
+            info = self._info or {}
+            return {"base_loaded": self.model is not None, "base_family": info.get("family"),
+                    "base_path": info.get("path"), **self.adapters.state()}
+
+    def load_adapter(self, path, **options):
+        with self._lock:
+            self._require_adapter_base()
+            before = set(self.adapters._adapters)
+
+            def load():
+                return self.adapters.load(self.model, self._info["family"], path, device=self._device, **options)
+            if self._device.type != "cuda":
+                return load()
+            size = Path(path, "adapter_model.safetensors")
+            planned = _weight_header(size)[0] if size.is_file() else 1
+            try:
+                with _cuda_operation(self._device, self._vram_limit) as telemetry:
+                    _cuda_admit(self._device, planned, telemetry["effective_limit_bytes"])
+                    return load()
+            except BaseException as error:
+                for name in set(self.adapters._adapters) - before:
+                    self.adapters.unload(name)
+                if isinstance(error, CudaStateError):
+                    self._quarantine()
+                raise
+
+    def _adapter_changed(self, previous):
+        # Captures describe the model as it ran; a different active adapter ends
+        # their live binding so replays and lenses cannot mix the two.
+        current = (self.adapters.active_id, self.adapters.active_scale, self.adapters.active_rank_slice)
+        if current != previous and self._capture_binding is not None:
+            self._capture_binding = object()
+
+    def activate_adapter(self, adapter_id, scale=1.0, rank_slice=None):
+        with self._lock:
+            self._require_adapter_base()
+            previous = (self.adapters.active_id, self.adapters.active_scale, self.adapters.active_rank_slice)
+            self.adapters.activate(adapter_id, scale, rank_slice=rank_slice)
+            self._adapter_changed(previous)
+
+    def unload_adapter(self, adapter_id):
+        from .qwen_trace import count_forward_hooks
+        with self._lock:
+            self._require_adapter_base()
+            previous = (self.adapters.active_id, self.adapters.active_scale, self.adapters.active_rank_slice)
+            self.adapters.unload(adapter_id)
+            self._adapter_changed(previous)
+            return count_forward_hooks(self.model)
+
+    @contextmanager
+    def comparison_session(self):
+        """Exclusive capture-mode access for one comparison condition."""
+        from .qwen_trace import count_forward_hooks
+        with self._lock:
+            self._require_adapter_base()
+            if self._info.get("mode") == "chat":
+                raise ValueError("Reload the model in Capture mode for activation comparison")
+            try:
+                if self._device.type == "cuda":
+                    with _cuda_operation(self._device, self._vram_limit) as telemetry:
+                        self._active_cuda_limit = telemetry["effective_limit_bytes"]
+                        yield self
+                else:
+                    yield self
+            except torch.OutOfMemoryError as error:
+                raise ValueError("Comparison ran out of GPU memory; use a shorter prompt or fewer layers") from error
+            except CudaStateError:
+                self._quarantine()
+                raise
+            finally:
+                self._active_cuda_limit = None
+                if count_forward_hooks(self.model):
+                    self._quarantine()
+
+    @contextmanager
+    def parked(self):
+        """Hold this model in CPU RAM while another checkpoint uses the GPU."""
+        with self._lock:
+            if self._quarantined:
+                raise RuntimeError("model owner is quarantined; restart the local app")
+            if self.model is None or self._device.type != "cuda":
+                yield
+                return
+
+            def move(device):
+                self.model.to(device)
+                self.adapters.move(device)
+                torch.cuda.empty_cache()
+            try:
+                move("cpu")
+                try:
+                    yield
+                finally:
+                    move(self._device)
+            except BaseException:
+                if next(self.model.parameters()).device != self._device:
+                    self._quarantine()
+                raise
+
     def capture_binding(self):
         """Opaque live-owner capability; never serialized into a saved trace."""
         with self._lock:
             return self._capture_binding
 
+    def _jacobian_identity_unlocked(self):
+        from .jacobian_lens import (
+            ESTIMATOR_FULL_EXACT,
+            SITE_BLOCK_OUTPUT,
+            adapter_binding,
+            composite_lens_fingerprint,
+            decoder_stack,
+            modality_support,
+            model_fingerprint,
+        )
+        if self._quarantined or self.model is None:
+            raise ValueError("load a supported local model first")
+        family = self._info["family"]
+        cached = getattr(self, "_jacobian_identity", None)
+        if cached is None or cached[0] is not self.model:
+            _, blocks = decoder_stack(self.model, family)
+            support = modality_support(family)
+            base_fp = model_fingerprint(self.model, family)
+            base_identity = {
+                "base_fingerprint": base_fp,
+                "family": family,
+                "layer_count": len(blocks),
+                "width": int(self.model.lm_head.weight.shape[1]),
+                "modality_scope": support["modality_scope"],
+                "text_decoder_supported": support["text_decoder_supported"],
+                "visual_tokens_supported": support["visual_tokens_supported"],
+                "decoder_path": support["decoder_path"],
+            }
+            self._jacobian_identity = cached = (self.model, base_identity)
+        base = cached[1]
+        binding = adapter_binding(
+            self.adapters, self.adapters.active_id, scale=self.adapters.active_scale,
+            rank_slice=self.adapters.active_rank_slice, model=self.model,
+        )
+        fp = composite_lens_fingerprint(
+            base_fingerprint=base["base_fingerprint"],
+            family=base["family"],
+            layer_count=base["layer_count"],
+            width=base["width"],
+            adapter_id=binding["adapter_id"],
+            adapter_weights_hash=binding["adapter_weights_hash"],
+            adapter_scale=binding["adapter_scale"],
+            adapter_rank_slice=binding["adapter_rank_slice"],
+            site=SITE_BLOCK_OUTPUT,
+            estimator_mode=ESTIMATOR_FULL_EXACT,
+        )
+        return {
+            **base,
+            **binding,
+            "fingerprint": fp,
+            "site": SITE_BLOCK_OUTPUT,
+            "estimator_mode": ESTIMATOR_FULL_EXACT,
+            "device": self._device.type,
+        }
+
     def jacobian_identity(self):
-        """Fingerprint and shape of the loaded model, cached for as long as that model stays loaded."""
-        from .jacobian_lens import decoder_stack, model_fingerprint
+        """Composite fingerprint and shape of the loaded model and any active LoRA adapter."""
         with self._lock:
-            if self._quarantined or self.model is None:
-                raise ValueError("load a supported local model first")
-            family = self._info["family"]
-            cached = getattr(self, "_jacobian_identity", None)
-            if cached is None or cached[0] is not self.model:
-                _, blocks = decoder_stack(self.model, family)
-                identity = {"fingerprint": model_fingerprint(self.model, family), "family": family,
-                            "layer_count": len(blocks), "width": int(self.model.lm_head.weight.shape[1])}
-                self._jacobian_identity = cached = (self.model, identity)
-            return {**cached[1], "device": self._device.type}
+            return self._jacobian_identity_unlocked()
 
     def jacobian_prompts(self, text, limit):
         """Tokenise fitting text into prompts the model's context can hold."""
@@ -964,31 +1215,44 @@ class LocalModelRuntime:
         with self._lock:
             if self._quarantined or self.model is None:
                 raise ValueError("load a supported local model first")
-            context = getattr(self.model.config, "n_positions", getattr(self.model.config, "max_position_embeddings", MAX_TOKENS))
+            cfg = text_config(self.model.config)
+            context = getattr(cfg, "n_positions", getattr(cfg, "max_position_embeddings", MAX_TOKENS))
             return split_passages(text, self.tokenizer, max_tokens=min(MAX_TOKENS, int(context)), limit=limit)
 
-    def jacobian_fit_prompt(self, token_ids, dim_batch):
-        """One prompt's Jacobian estimate on the loaded model. Model weights and state are unchanged."""
+    def jacobian_fit_prompt(self, token_ids, dim_batch, *, expected_fingerprint=None):
+        """One prompt's Jacobian estimate on the loaded model (and active adapter, if any). Weights are unchanged."""
         from .jacobian_lens import prompt_jacobians
         with self._lock:
             if self._quarantined:
                 raise RuntimeError("model owner is quarantined; restart the local app")
             if self.model is None:
                 raise ValueError("load a supported local model first")
-            family, vocabulary = self._info["family"], self.model.config.vocab_size
+            identity = self._jacobian_identity_unlocked()
+            if expected_fingerprint is not None and identity["fingerprint"] != expected_fingerprint:
+                raise ValueError("model or active LoRA adapter changed during Jacobian lens fitting")
+            family = self._info["family"]
+            vocabulary = int(text_config(self.model.config).vocab_size)
             if (type(token_ids) is not list or not token_ids
                     or any(type(token) is not int or not 0 <= token < vocabulary for token in token_ids)):
                 raise ValueError("fitting prompt must be a nonempty list of vocabulary token IDs")
             ids = torch.tensor([token_ids], dtype=torch.int64, device=self._device)
+            adapter_kwargs = {
+                "adapter_manager": self.adapters if self.adapters.active_id is not None else None,
+                "adapter_id": self.adapters.active_id,
+                "adapter_scale": self.adapters.active_scale,
+                "adapter_rank_slice": self.adapters.active_rank_slice,
+            }
             if self._device.type != "cuda":
-                return prompt_jacobians(self.model, family, ids, dim_batch=dim_batch)
+                return prompt_jacobians(self.model, family, ids, dim_batch=dim_batch, **adapter_kwargs)
             width, layers = int(self.model.lm_head.weight.shape[1]), self._info["layers"]
             # Activations retained for the backward passes; a planning estimate, not a peak bound.
             planned = dim_batch * len(token_ids) * width * 4 * len(layers) * 24
+            if self.adapters.active_id is not None and self.adapters.active_rank_slice is not None:
+                planned += self.adapters.slice_bytes(self.adapters.active_id, self.adapters.active_rank_slice)
             try:
                 with _cuda_operation(self._device, self._vram_limit) as telemetry:
                     _cuda_admit(self._device, planned, telemetry["effective_limit_bytes"])
-                    return prompt_jacobians(self.model, family, ids, dim_batch=dim_batch)
+                    return prompt_jacobians(self.model, family, ids, dim_batch=dim_batch, **adapter_kwargs)
             except CudaStateError:
                 self._quarantine()
                 raise
@@ -1013,7 +1277,7 @@ class LocalModelRuntime:
             if self._device.type == "cuda":
                 try:
                     with _cuda_operation(self._device, self._vram_limit) as telemetry:
-                        _cuda_admit(self._device, planned_bytes(len(input_token_ids), self.model.config.vocab_size),
+                        _cuda_admit(self._device, planned_bytes(len(input_token_ids), text_config(self.model.config).vocab_size),
                                     telemetry["effective_limit_bytes"])
                         result = project(self.model, self.tokenizer, family, sources, **options)
                     result["gpu_memory"] = copy.deepcopy(telemetry)
@@ -1091,7 +1355,7 @@ class LocalModelRuntime:
                 self._quarantine()
                 raise
 
-    def run(self, prompt, settings, image_bytes=None):
+    def run(self, prompt, settings, image_bytes=None, *, image_path=None, allowed_image_root=None):
         with self._lock:
             if self._quarantined:
                 raise RuntimeError("model owner is quarantined after a failed forward; restart the local app")
@@ -1099,14 +1363,16 @@ class LocalModelRuntime:
                 raise ValueError("load a supported local model first")
             if self._info.get("mode") == "chat":
                 raise ValueError("Reload the model in Capture mode for activation tracing")
+            if image_bytes is not None and image_path is not None:
+                raise ValueError("provide either image_bytes or image_path, not both")
             opts = self._settings(settings)
-            self._info["execution_numerics"] = self._numerics()
+            self._info["execution_numerics"] = self._numerics(self._info["dtype"])
             if self._device.type != "cuda":
-                return self._run(prompt, opts, image_bytes)
+                return self._run(prompt, opts, image_bytes, image_path=image_path, allowed_image_root=allowed_image_root)
             try:
                 with _cuda_operation(self._device, self._vram_limit) as telemetry:
                     self._active_cuda_limit = telemetry["effective_limit_bytes"]
-                    result = self._run(prompt, opts, image_bytes)
+                    result = self._run(prompt, opts, image_bytes, image_path=image_path, allowed_image_root=allowed_image_root)
                 telemetry["operation"] = "query and complete CPU capture offload"
                 self._info["gpu_memory"] = telemetry
                 result["gpu_memory"] = copy.deepcopy(telemetry)
@@ -1118,20 +1384,30 @@ class LocalModelRuntime:
             finally:
                 self._active_cuda_limit = None
 
-    def _run(self, prompt, opts, image_bytes):
+    def _run(self, prompt, opts, image_bytes, *, image_path=None, allowed_image_root=None):
         from .transformer_trace import GPT2TraceSession
         from .trace_schema import GenerationContext
         from .distilbert_trace import trace_distilbert_masked_lm
         from .flan_t5_trace import T5TracePoint, trace_t5_forward
         from .vit_trace import ViTTracePoint, trace_vit_classifier
         from .llama_trace import trace_llama_causal_lm
+        from .qwen_trace import build_mm_token_type_ids, read_bounded_image_bytes, trace_decoder_causal_lm
         family, model = self._info["family"], self.model
+        text = text_config(model.config)
+        adapter = self.adapters.active_id
+        scoped = family in QWEN_FAMILIES or adapter is not None
         run_id = uuid.uuid4().hex
         captures, steps, used_bytes = [], [], 0
-        masks, ids, pixels, image_meta = None, None, None, None
+        masks, ids, pixels, image_grid_thw, mm_token_type_ids, image_meta, token_spans = None, None, None, None, None, None, None
+        raw_patches, n_visual = 0, 0
         generated, tokens = [], []
+        has_image = image_bytes is not None or image_path is not None
+        if has_image and family not in ("vit", "qwen2_5_vl"):
+            raise ValueError(f"image inputs are not supported for {family} captures")
         if family == "vit":
             from PIL import Image
+            if image_path is not None:
+                image_bytes, _ = read_bounded_image_bytes(image_path, allowed_root=allowed_image_root)
             if type(image_bytes) is not bytes or not image_bytes or len(image_bytes) > 10 * 1024 * 1024:
                 raise ValueError("choose an image file no larger than 10 MiB")
             dimensions = self._image_geometry()
@@ -1153,19 +1429,67 @@ class LocalModelRuntime:
                 raise ValueError("requested classifier logits exceed max_logits_bytes")
         else:
             ids, masks = self._text_inputs(prompt, opts)
+            if family == "qwen2_5_vl" and has_image:
+                from PIL import Image
+                if self.processor is None:
+                    raise ValueError("Qwen2.5-VL image tracing requires a local preprocessor_config.json image processor")
+                raw_img, img_meta = read_bounded_image_bytes(
+                    image_bytes if image_bytes is not None else image_path,
+                    allowed_root=allowed_image_root,
+                )
+                with Image.open(io.BytesIO(raw_img)) as image:
+                    image.load()
+                    processed = self.processor(images=image.convert("RGB"), return_tensors="pt")
+                pixels = processed["pixel_values"].to(dtype=next(model.model.visual.parameters()).dtype)
+                image_grid_thw = processed["image_grid_thw"].to(dtype=torch.int64)
+                merge_size = int(getattr(model.config.vision_config, "spatial_merge_size", 2))
+                raw_patches = int(image_grid_thw.prod(dim=1).sum().item())
+                n_visual = raw_patches // (merge_size * merge_size)
+                image_token_id = int(model.config.image_token_id)
+                existing_vis = int((ids == image_token_id).sum().item())
+                if existing_vis == 0:
+                    prefix_ids = []
+                    if type(getattr(model.config, "vision_start_token_id", None)) is int:
+                        prefix_ids.append(int(model.config.vision_start_token_id))
+                    prefix_ids.extend([image_token_id] * n_visual)
+                    if type(getattr(model.config, "vision_end_token_id", None)) is int:
+                        prefix_ids.append(int(model.config.vision_end_token_id))
+                    prefix = torch.tensor([prefix_ids], dtype=torch.int64)
+                    ids = torch.cat((prefix, ids), dim=1)
+                    masks = torch.cat((torch.ones_like(prefix), masks), dim=1)
+                elif existing_vis != n_visual:
+                    raise ValueError(
+                        f"prompt contains {existing_vis} image tokens, but processed image requires {n_visual}"
+                    )
+                if ids.shape[1] > opts["max_input_tokens"]:
+                    raise ValueError("image+text prompt exceeds max_input_tokens; no truncation was performed")
+                mm_token_type_ids = build_mm_token_type_ids(ids, model.config)
+                image_meta = {
+                    **img_meta,
+                    "image_grid_thw": image_grid_thw.tolist(),
+                    "raw_patch_count": raw_patches,
+                    "visual_token_count": n_visual,
+                    "vision_layers": list(opts["vision_layers"]),
+                    "capture_vision_merger": bool(opts["capture_vision_merger"]),
+                }
+            elif family == "qwen2_5_vl" and (opts["vision_layers"] or opts["capture_vision_merger"]):
+                raise ValueError("vision_layers and capture_vision_merger require an image input")
             tokens = self.tokenizer.convert_ids_to_tokens(ids[0].tolist())
-            total_steps = opts["max_new_tokens"] if family in ("gpt2", "llama", "t5") else 1
-            limit = getattr(model.config, "n_positions", getattr(model.config, "max_position_embeddings", None))
-            required = ids.shape[1] + (total_steps - 1 if family in ("gpt2", "llama") else 0)
+            total_steps = opts["max_new_tokens"] if family in CAUSAL_FAMILIES + ("t5",) else 1
+            limit = getattr(text, "n_positions", getattr(text, "max_position_embeddings", None))
+            required = ids.shape[1] + (total_steps - 1 if family in CAUSAL_FAMILIES else 0)
             if limit is not None and required > limit:
                 raise ValueError("requested prompt/generation exceeds model position limit; no truncation was performed")
             if family == "distilbert":
                 mask_id = self.tokenizer.mask_token_id
                 if mask_id is None or not bool((ids == mask_id).any()):
                     raise ValueError(f"this masked-LM requires a mask token, for example {self.tokenizer.mask_token or '[MASK]'}")
-            estimate = self._estimate(opts, ids.shape[1], total_steps)
-            vocab = model.config.vocab_size
-            logits_tokens = (ids.shape[1] + total_steps - 1 if family in ("gpt2", "llama") else total_steps if family == "t5" else ids.shape[1])
+            estimate = self._estimate(
+                opts, ids.shape[1], total_steps,
+                vision_patches=raw_patches, vision_merged_tokens=n_visual,
+            )
+            vocab = text.vocab_size
+            logits_tokens = (ids.shape[1] + total_steps - 1 if family in CAUSAL_FAMILIES else total_steps if family == "t5" else ids.shape[1])
             if logits_tokens * vocab * 4 > opts["max_logits_bytes"]:
                 raise ValueError("requested logits exceed max_logits_bytes")
         start = getattr(model.config, "decoder_start_token_id", None)
@@ -1178,9 +1502,11 @@ class LocalModelRuntime:
                 logits_bytes = model.config.num_labels * 4
                 input_bytes = pixels.numel() * pixels.element_size() * 2  # Upload + adapter private raw-bit clone.
             else:
-                logits_bytes = logits_tokens * model.config.vocab_size * 4
+                logits_bytes = logits_tokens * text.vocab_size * 4
                 input_bytes = ((ids.numel() + total_steps) * 48 if family == "llama" else
                     (ids.numel() + total_steps) * 16 + (ids.numel() * 16 if family == "distilbert" else 0))
+                if pixels is not None:
+                    input_bytes += pixels.numel() * pixels.element_size() * 2 + (ids.numel() + total_steps) * 8
             incremental = (estimate["estimated_gpu_capture_transient_bytes"] + estimate["estimated_visible_workspace_bytes"]
                            + 4 * estimate["largest_selected_boundary_bytes"] + logits_bytes + input_bytes)
             estimate["cuda_logits_bytes"] = logits_bytes
@@ -1189,7 +1515,11 @@ class LocalModelRuntime:
             if self._device.type == "cuda":
                 if pixels is not None:
                     pixels = pixels.to(self._device)
-                else:
+                if image_grid_thw is not None:
+                    image_grid_thw = image_grid_thw.to(self._device)
+                if mm_token_type_ids is not None:
+                    mm_token_type_ids = mm_token_type_ids.to(self._device)
+                if ids is not None:
                     ids = ids.to(self._device)
                     masks = masks.to(self._device)
                 if decoder is not None:
@@ -1198,7 +1528,19 @@ class LocalModelRuntime:
                 budget = {"max_events": opts["max_events"] - len(captures),
                           "max_trace_bytes": opts["max_trace_bytes"] - used_bytes}
                 ident = f"{run_id}-{forward}"
-                if family == "llama":
+                if scoped:
+                    with self._active_adapter():
+                        result = trace_decoder_causal_lm(model, family, ids, masks, run_id=ident,
+                            layers=opts["layers"], modules=opts["targets"], **budget,
+                            max_tensor_bytes=opts["max_tensor_bytes"], max_logits_bytes=opts["max_logits_bytes"],
+                            pixel_values=pixels, image_grid_thw=image_grid_thw,
+                            mm_token_type_ids=mm_token_type_ids,
+                            vision_layers=opts["vision_layers"] if pixels is not None else (),
+                            capture_vision_merger=opts["capture_vision_merger"] if pixels is not None else False)
+                    output, records = result.output, result.events
+                    if forward == 0 and result.token_spans is not None:
+                        token_spans = result.token_spans
+                elif family == "llama":
                     result = trace_llama_causal_lm(model, ids, masks, run_id=ident,
                         layers=opts["layers"], modules=opts["targets"], **budget,
                         max_tensor_bytes=opts["max_tensor_bytes"], max_logits_bytes=opts["max_logits_bytes"],
@@ -1248,7 +1590,9 @@ class LocalModelRuntime:
                         "input_token_ids": None if ids is None else ids[0].tolist(),
                         "input_attention_mask": None if masks is None else masks[0].tolist(),
                         "decoder_token_ids": None if decoder is None else decoder[0].tolist()}
-                if family in ("gpt2", "llama", "t5"):
+                if mm_token_type_ids is not None:
+                    step["mm_token_type_ids"] = mm_token_type_ids[0].tolist()
+                if family in CAUSAL_FAMILIES + ("t5",):
                     logits = output.logits[0, -1]
                     next_id = int(logits.argmax())
                     scores, choices = torch.topk(logits, min(5, logits.numel()))
@@ -1256,14 +1600,18 @@ class LocalModelRuntime:
                     step["selected_token_id"] = next_id
                     del logits  # A last-row view otherwise retains the previous full logits allocation.
                     generated.append(next_id)
-                    if family in ("gpt2", "llama"):
+                    if family in CAUSAL_FAMILIES:
                         ids = torch.cat((ids, torch.tensor([[next_id]], dtype=torch.int64, device=self._device)), dim=1)
                         masks = (torch.cat((masks, torch.ones((1, 1), dtype=torch.int64, device=self._device)), dim=1)
-                                 if family == "llama" else torch.ones_like(ids))
+                                 if family != "gpt2" else torch.ones_like(ids))
+                        if mm_token_type_ids is not None:
+                            mm_token_type_ids = torch.cat(
+                                (mm_token_type_ids, torch.zeros((1, 1), dtype=torch.int64, device=self._device)), dim=1
+                            )
                     else:
                         decoder = torch.cat((decoder, torch.tensor([[next_id]], dtype=torch.int64, device=self._device)), dim=1)
                     steps.append(step)
-                    eos = model.config.eos_token_id
+                    eos = text.eos_token_id
                     if next_id in (eos if isinstance(eos, list) else [eos]):
                         stop_reason = "eos"
                         break
@@ -1286,17 +1634,27 @@ class LocalModelRuntime:
                     stop_reason = "single image-classification forward"
                     steps.append(step)
                 del output, records, record
-                if family in ("distilbert", "vit", "llama"):
+                if scoped or family in ("distilbert", "vit", "llama"):
                     del result
-            if family in ("gpt2", "llama", "t5"):
+            if family in CAUSAL_FAMILIES + ("t5",):
                 answer = self.tokenizer.decode(generated, skip_special_tokens=True)
             token_labels, token_labels_note = _token_labels(self.tokenizer, steps)
+            input_modality = (
+                "image_only" if family == "vit" else
+                "image_text" if (family == "qwen2_5_vl" and pixels is not None) else
+                "text_only"
+            )
             return {"answer": answer, "task": self._info["task"], "events": captures,
                     "warning": self._info.get("warning"),
+                    "adapter": None if adapter is None else self.adapters.record(adapter),
                     "token_labels": token_labels, "token_labels_note": token_labels_note,
-                    "model": self.info(), "settings": {**opts, "targets": list(opts["targets"]), "layers": list(opts["layers"])},
+                    "model": self.info(), "settings": {**opts, "targets": list(opts["targets"]), "layers": list(opts["layers"]), "vision_layers": list(opts["vision_layers"])},
                     "prompt": prompt if family != "vit" else None,
-                    "prompt_note": ("Plain text completion; no automatic chat template is applied" if family == "llama" else
+                    "input_modality": input_modality,
+                    "visual_tracing": input_modality == "image_text",
+                    "token_spans": token_spans,
+                    "prompt_note": ("Image+text multimodal capture (visual patch tokens and text tokens tagged distinctly)" if input_modality == "image_text" else
+                        "Plain text completion; no automatic chat template is applied" if family == "llama" or family in QWEN_FAMILIES else
                         "Text input used as supplied" if family != "vit" else "Text prompt is unused for image classification"),
                     "steps": steps, "tokens": tokens, "generated_token_ids": generated,
                     "stop_reason": stop_reason, "estimates": estimate, "image_metadata": image_meta,

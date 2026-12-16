@@ -41,8 +41,9 @@
   function sceneUnavailable(reason){
     sceneFailed=true;$('scene-render-status').textContent=reason||'3D rendering unavailable. Use the captured-site list.';if($('scene-view').value==='scene'){$('scene-view').value='list';$('layer-map-options').open=true;$('explorer-options').open=true;}syncSceneVisibility();
   }
-  // Lens is the default view; the 3D site scene and the site list remain available.
-  let lensApi=null, viewChosen=false;
+  // Lens is the default view; the 3D site scene, site list, and side-by-side Compare view remain available.
+  let lensApi=null, compareApi=null, bridgeApi=null, viewChosen=false, lastNonCompareView='lens';
+  const decoderFamilies = ['gpt2', 'llama', 'qwen2', 'qwen3', 'qwen2_5_vl', 'qwen3_vl'];
   async function selectCapturedVector(eventIndex, vector) {
     const result = await api(`events?offset=${eventIndex}&limit=1`);
     const event = (result.events || [])[0];
@@ -55,19 +56,85 @@
     if(!library||typeof library.create!=='function'||!$('lens-view'))return;
     lensApi=library.create($('lens-view'),{api,selectVector:selectCapturedVector});
   }
+  function setCompareView(open){
+    if(open && !compareApi)return;
+    const current=$('scene-view').value;
+    if(open){
+      if(current!=='compare')lastNonCompareView=current;
+      $('scene-view').value='compare';
+      viewChosen=true;
+      $('explorer-options').open=false;
+    }else if(current==='compare'){
+      const target=['lens','scene','list'].includes(lastNonCompareView)?lastNonCompareView:(lensApi?'lens':sceneFailed?'list':'scene');
+      $('scene-view').value=(target==='scene'&&sceneFailed)||(target==='lens'&&!lensApi)?'list':target;
+    }
+    syncSceneVisibility();
+  }
+  function initializeCompare(){
+    const library=typeof window!=='undefined'?window.MLGCompare:null;
+    if(!library||typeof library.create!=='function'||!$('compare-view'))return;
+    compareApi=library.create({
+      api,
+      async runExclusive(message, callback){
+        let caught=null;
+        await action(message, async()=>{
+          try{await callback();}catch(err){caught=err;throw err;}
+        });
+        if(caught)throw caught;
+      },
+      useCheckpointPath(path){
+        const field=$('model-path');
+        field.value=path; invalidateInspection(); invalidateBrowse(true);
+        $('session-options').open=true;
+        field.focus({preventScroll:true}); field.scrollIntoView({block:'nearest',behavior:'instant'});
+      },
+      openQueryDock(){setDock('query', true);},
+      getPromptText(){return $('prompt')?.value || '';},
+      setPromptText(text){if($('prompt'))$('prompt').value=text || '';},
+      openCompareView(){setCompareView(true);},
+      openAdaptersDrawer(){
+        $('session-options').open=true;
+        if($('adapters-options')){$('adapters-options').open=true;$('adapters-options').scrollIntoView({block:'nearest'});}
+      },
+    });
+  }
+  function setBridgeView(open){
+    if(open && !bridgeApi)return;
+    const current=$('scene-view').value;
+    if(open){
+      if(current!=='bridge'&&current!=='compare')lastNonCompareView=current;
+      $('scene-view').value='bridge';
+      viewChosen=true;
+      $('explorer-options').open=false;
+    }else if(current==='bridge'){
+      const target=['lens','scene','list'].includes(lastNonCompareView)?lastNonCompareView:(lensApi?'lens':sceneFailed?'list':'scene');
+      $('scene-view').value=(target==='scene'&&sceneFailed)||(target==='lens'&&!lensApi)?'list':target;
+    }
+    syncSceneVisibility();
+  }
+  function initializeBridge(){
+    const library=typeof window!=='undefined'?window.MLGBridge:null;
+    if(!library||typeof library.create!=='function'||!$('bridge-view'))return;
+    bridgeApi=library.create($('bridge-view'),{api});
+  }
   function syncLens(){
     if(state.run&&!viewChosen)$('scene-view').value=state.run.lens_available&&lensApi?'lens':sceneFailed?'list':'scene';
     if(lensApi){lensApi.setRun(state.run);lensApi.setBusy(state.busy);}
     syncSceneVisibility();
   }
   function syncSceneVisibility(){
-    const view=$('scene-view').value,lens=view==='lens'&&!!lensApi;
-    $('scene-ui').setAttribute('data-view',lens?'lens':view);$('layer-map-body').setAttribute('data-view',view==='scene'?'scene':'list');
+    const view=$('scene-view').value,lens=view==='lens'&&!!lensApi,compare=view==='compare'&&!!compareApi,bridge=view==='bridge'&&!!bridgeApi;
+    $('scene-ui').setAttribute('data-view',bridge?'bridge':compare?'compare':lens?'lens':view);$('layer-map-body').setAttribute('data-view',view==='scene'?'scene':'list');
     $('lens-view').hidden=!lens||!state.run;if(lensApi)lensApi.setActive(lens&&!!state.run);
+    if($('compare-view'))$('compare-view').hidden=!compare;if(compareApi)compareApi.setActive(compare);
+    if($('compare-toggle-btn'))$('compare-toggle-btn').setAttribute('aria-pressed',String(compare));
+    if($('bridge-view'))$('bridge-view').hidden=!bridge;if(bridgeApi)bridgeApi.setActive(bridge);
+    if($('bridge-toggle-btn'))$('bridge-toggle-btn').setAttribute('aria-pressed',String(bridge));
+    $('scene-empty').hidden=!!state.run||compare||bridge;
     const scene=view==='scene'&&!sceneFailed&&!!sceneApi;
     $('scene-reset').disabled=state.busy||!scene||!state.mapCapture;
     $('scene-canvas').hidden=!scene||!state.mapCapture;$('layer-map-body').hidden=scene&&!!state.mapCapture;
-    if(!scene && !lens && state.run)$('explorer-options').open=true;
+    if(!scene && !lens && !compare && !bridge && state.run)$('explorer-options').open=true;
     if(sceneApi){sceneApi.setActive(scene&&!!state.mapCapture);if(scene&&state.mapCapture)sceneApi.resize();}syncSceneControls();
   }
   function replaceSceneLayers(layers){
@@ -93,7 +160,7 @@
     catch(_){sceneUnavailable('3D rendering unavailable. Use the captured-site list.');}
   }
 
-  function revealOptions(id) { $(id).open = true; if (['vector-options','source-position-options','feature-values-options','intervention-options','sensitivity-options','reference-options'].includes(id)) setDock('selection',true); if (['vector-options','source-position-options','feature-values-options','intervention-options','sensitivity-options'].includes(id)) $('selection-details').open = true; if (['map-tools-options','source-options','event-catalog-options'].includes(id)) $('explorer-options').open = true; if (id === 'map-tools-options') $('layer-map-options').open = true; if (id === 'source-options') $('event-catalog-options').open = true; if (id === 'vector-options') $('source-position-options').open = true; if (['model-options','saved-options','capture-options','chat-options','privacy-options','download-options'].includes(id)) $('session-options').open = true; }
+  function revealOptions(id) { $(id).open = true; if (['vector-options','source-position-options','feature-values-options','intervention-options','sensitivity-options','reference-options'].includes(id)) setDock('selection',true); if (['vector-options','source-position-options','feature-values-options','intervention-options','sensitivity-options'].includes(id)) $('selection-details').open = true; if (['hf-dataset-picker'].includes(id)) setDock('query',true); if (['map-tools-options','source-options','event-catalog-options'].includes(id)) $('explorer-options').open = true; if (id === 'map-tools-options') $('layer-map-options').open = true; if (id === 'source-options') $('event-catalog-options').open = true; if (id === 'vector-options') $('source-position-options').open = true; if (['model-options','saved-options','capture-options','chat-options','privacy-options','download-options','hf-research-options','adapters-options'].includes(id)) $('session-options').open = true; }
   function notice(message, error = false) { $('notice').textContent = message; $('notice').hidden = !message; $('notice').classList.toggle('error', error); }
   async function api(path, body, {allowErrorField=false} = {}) {
     if (body === undefined && /^(events|vectors|tensor|layer-map)\?/.test(path) && state.run?.capture_id) path += `&capture_id=${encodeURIComponent(state.run.capture_id)}`;
@@ -262,7 +329,7 @@
     $('model-replace-warning').hidden = !state.model && !state.run && !state.experiment;
   }
   function syncButtons() {
-    syncDownloads(); syncDeviceChoice(); if (lensApi) lensApi.setBusy(state.busy);
+    syncDownloads(); syncDeviceChoice(); if (lensApi) lensApi.setBusy(state.busy); if (compareApi) compareApi.setBusy(state.busy);
     $('scene-toolbar').hidden = !state.run; $('explorer-options').hidden = !state.run;syncSceneControls();
     $('scene-reset').disabled = state.busy || sceneFailed || !sceneApi || !state.mapCapture || $('scene-view').value !== 'scene';
     const ready = state.model && state.model.state !== 'quarantined', vision = String(state.model?.family || '').toLowerCase().includes('vit');
@@ -441,7 +508,7 @@
     for (const target of targets) { const name = typeof target === 'string' ? target : target.name; if (!name) continue; const label = document.createElement('label'), input = document.createElement('input'); input.type = 'checkbox'; input.value = name; input.checked = !preserveTargets || selectedTargets.has(name); label.append(input, document.createTextNode(name)); $('target-options').append(label); }
     const family = String(info?.family || '').toLowerCase();
     const vision = family.includes('vit'); $('image-input-group').hidden = !vision; $('prompt').hidden = vision; document.querySelector('label[for="prompt"]').hidden = vision;
-    $('prompt-help').textContent = vision ? 'Classify one image. The app captures supported ViT module outputs; patch positions are not text tokens.' : family.includes('distilbert') ? 'Include [MASK] where you want DistilBERT to predict a token. It does not continue a conversation.' : family === 'llama' ? 'Llama completes raw text with uncached steps; no automatic chat template is applied. Format chat prompts yourself. Supports default or static Llama 3 RoPE.' : family.includes('t5') ? 'Use a T5 task prompt, such as “translate English to German: …”.' : 'GPT-2 continues your text, choosing the highest-scoring next token.';
+    $('prompt-help').textContent = vision ? 'Classify one image. The app captures supported ViT module outputs; patch positions are not text tokens.' : family.includes('distilbert') ? 'Include [MASK] where you want DistilBERT to predict a token. It does not continue a conversation.' : family === 'llama' ? 'Llama completes raw text with uncached steps; no automatic chat template is applied. Format chat prompts yourself. Supports default or static Llama 3 RoPE.' : ['qwen2', 'qwen3', 'qwen2_5_vl', 'qwen3_vl'].includes(family) ? 'Qwen completes raw text in capture mode (use Chat mode for automatic chat templates). Supports hook-safe LoRA adapters and side-by-side comparison.' : family.includes('t5') ? 'Use a T5 task prompt, such as “translate English to German: …”.' : 'GPT-2 continues your text, choosing the highest-scoring next token.';
     $('chat-mode-note').hidden = $('chat-options').hidden = $('chat-panel').hidden = !isChat();
     $('capture-options').hidden = isChat(); $('input-tokens-options').hidden = isChat();
     if (isChat()) {
@@ -455,6 +522,7 @@
         $('chat-output').value = String(Math.max(1, Math.min(512, Math.floor(context / 4))));
       }
     }
+    if (compareApi) compareApi.setModel(info);
     syncButtons();
   }
   function clearView() {
@@ -486,7 +554,7 @@
     if(!c||c.status!=='known'){unavailable('select a verified source position.');return;}
     if(c.batch_position!==0||!safeId(c.app_forward_index)||!safeId(c.token_position)||!safeId(c.token_id)){unavailable('recorded source coordinates are incomplete.');return;}
     const family=state.run?.model?.family, steps=state.run?.steps;
-    const supported=(['gpt2','llama','distilbert'].includes(family)&&c.stack==='input')||(family==='t5'&&c.stack==='decoder');
+    const supported=([...decoderFamilies,'distilbert'].includes(family)&&c.stack==='input')||(family==='t5'&&c.stack==='decoder');
     if(!supported||c.image_coordinate){unavailable(family==='vit'||c.stack==='image'?'image patches have no token prediction. See the whole-model class output.':family==='t5'&&c.stack==='encoder'?'encoder positions have no next-token readout. Choose a captured decoder position.':'this stream has no position-matched token readout. See the whole-model response.');return;}
     if(!Array.isArray(steps)||steps.length>4096||steps.some(s=>!s||typeof s!=='object'||Array.isArray(s)||!safeId(s.app_forward_index))){unavailable('forward records are missing or malformed.');return;}
     const matches=steps.filter(s=>s.app_forward_index===c.app_forward_index);
@@ -504,7 +572,7 @@
       if(!selected){unavailable('no mask prediction was recorded here. Choose a captured mask position.');return;}
     }else{
       if(c.token_position!==ids.length-1){unavailable('no prediction was saved here. Choose the last input position if captured.');return;}
-      if(['gpt2','llama'].includes(family)){
+      if(decoderFamilies.includes(family)){
         const mask=step.input_attention_mask;
         if(!Array.isArray(mask)||mask.length!==ids.length||mask.some(value=>value!==0&&value!==1)||mask[c.token_position]!==1){unavailable('the recorded attention mask is missing, invalid or masked here.');return;}
       }
@@ -566,7 +634,7 @@
     }
     if (!out.children.length) outputRow('Recorded readout', 'Output details unavailable', 'See the preserved metadata; no scores are inferred.');
     const stackSelect = $('input-token-stack'), previous = stackSelect.value; stackSelect.replaceChildren();
-    const stacks = family === 't5' ? ['encoder', 'decoder'] : ['gpt2','llama','distilbert'].includes(family) ? ['input'] : [];
+    const stacks = family === 't5' ? ['encoder', 'decoder'] : [...decoderFamilies,'distilbert'].includes(family) ? ['input'] : [];
     for (const stack of stacks) { const option = document.createElement('option'); option.value = stack; option.textContent = stack === 'decoder' ? 'Decoder inputs' : stack === 'encoder' ? 'Encoder inputs' : 'Input tokens'; stackSelect.append(option); }
     stackSelect.value = stacks.includes(previous) ? previous : stacks[0] || '';
     const stack = stackSelect.value, list = stack === 'decoder' ? record.decoder_token_ids : record.input_token_ids;
@@ -816,7 +884,7 @@
     $('saved-status').textContent = `${state.saved.length} captures${result.truncated ? ' · list truncated' : ''}. Open validates a selected capture; incomplete exports cannot be opened.`;
   }
   function referenceSelectionReady() {
-    return !!(!state.liveStatusUnverified && state.run?.reference_available && state.run.capture_id && state.run.run_kind !== 'intervention_comparison' && ['gpt2','llama'].includes(state.model?.family) && state.model.state !== 'quarantined' && state.event && state.coordinate?.status === 'known' && Number($('vector-index').value) === state.vector);
+    return !!(!state.liveStatusUnverified && state.run?.reference_available && state.run.capture_id && state.run.run_kind !== 'intervention_comparison' && decoderFamilies.includes(state.model?.family) && state.model.state !== 'quarantined' && state.event && state.coordinate?.status === 'known' && Number($('vector-index').value) === state.vector);
   }
   function invalidateReferenceView() {
     state.referenceRequest++; state.referenceMode = null; state.referenceOffset = 0; state.referenceTotal = 0;
@@ -857,15 +925,15 @@ Same feature coordinates—not token alignment. Inputs and source positions may 
     syncButtons();
   }
   function interventionReady() {
-    return !!(!state.liveStatusUnverified && state.run?.intervention_available && state.run.capture_id && state.run.run_kind !== 'intervention_comparison' && ['gpt2', 'llama'].includes(state.model?.family) && state.model.state !== 'quarantined' && state.event && Number($('vector-index').value) === state.vector && state.coordinate?.status === 'known');
+    return !!(!state.liveStatusUnverified && state.run?.intervention_available && state.run.capture_id && state.run.run_kind !== 'intervention_comparison' && decoderFamilies.includes(state.model?.family) && state.model.state !== 'quarantined' && state.event && Number($('vector-index').value) === state.vector && state.coordinate?.status === 'known');
   }
   function interventionReason() {
     if (state.liveStatusUnverified) return 'Session status could not be verified. Refresh device status in Model & settings before another model run.';
-    if (!state.model || state.model.state === 'quarantined') return 'Load a ready GPT-2 or supported standard Llama model to replay. Unloaded or quarantined models cannot be edited; saved comparisons remain inspectable.';
-    if (!['gpt2', 'llama'].includes(state.model.family)) return 'Interventions support live GPT-2 or standard Llama only. Other captures remain inspectable.';
-    if (!state.run?.intervention_available || state.run.run_kind === 'intervention_comparison') return state.run?.intervention_reason || 'This capture is read-only for intervention; make a fresh supported live GPT-2 or standard Llama capture.';
+    if (!state.model || state.model.state === 'quarantined') return 'Load a ready GPT-2, Qwen, or supported standard Llama model to replay. Unloaded or quarantined models cannot be edited; saved comparisons remain inspectable.';
+    if (!decoderFamilies.includes(state.model.family)) return 'Interventions support live GPT-2, Qwen2/3/2.5-VL, or standard Llama only. Other captures remain inspectable.';
+    if (!state.run?.intervention_available || state.run.run_kind === 'intervention_comparison') return state.run?.intervention_reason || 'This capture is read-only for intervention; make a fresh supported live capture.';
     if (state.coordinate?.status !== 'known' || Number($('vector-index').value) !== state.vector) return 'Read a vector with validated source coordinates first.';
-    return 'A current live GPT-2 or supported standard Llama capture identifier is required.';
+    return 'A current live capture identifier is required.';
   }
   const sensitivitySites = ['attention', 'mlp', 'block'];
   function sensitivityChoices() {
@@ -1169,8 +1237,11 @@ Same feature coordinates—not token alignment. Inputs and source positions may 
   }) && $('session-options').open) focusModelInput(); });
   $('load-button').addEventListener('click', async () => { if (await action('Loading local model on the selected device. This may take a while…', async () => { const path = $('model-path').value.trim(); if (!path) throw new Error('Enter a local checkpoint folder.'); const execution = loadSettings(); const info = await api('load', {path, ...execution}); clearView(); resetChat(); setModel(info); await refreshReferenceOptional(); }) && $('session-options').open) focusModelInput(); });
   $('open-button').addEventListener('click', () => action('Opening saved capture into RAM…', async () => { const path = $('open-path').value.trim(); if (!path) throw new Error('Enter a saved capture folder.'); const opened = await api('open', {path}); clearView(); showRun(opened); await loadEvents(); $('saved-status').textContent = 'Selected capture opened and validated. Other listed exports remain unverified.'; await refreshReferenceOptional(); }));
-  initializeLens(); $('scene-view').value = lensApi ? 'lens' : 'scene'; $('layer-map-body').setAttribute('data-view', lensApi ? 'list' : 'scene');
-  $('scene-view').addEventListener('change', () => { const view = $('scene-view').value; viewChosen = true; if (!['lens','scene','list'].includes(view)||(view==='scene'&&sceneFailed)||(view==='lens'&&!lensApi)) $('scene-view').value = 'list'; if ($('scene-view').value === 'lens') $('explorer-options').open = false; syncSceneVisibility(); });
+  initializeLens(); initializeCompare(); initializeBridge(); $('scene-view').value = lensApi ? 'lens' : 'scene'; lastNonCompareView = $('scene-view').value; $('layer-map-body').setAttribute('data-view', lensApi ? 'list' : 'scene');
+  $('scene-view').addEventListener('change', () => { const view = $('scene-view').value; viewChosen = true; if (!['lens','scene','list','compare','bridge'].includes(view)||(view==='scene'&&sceneFailed)||(view==='lens'&&!lensApi)||(view==='compare'&&!compareApi)||(view==='bridge'&&!bridgeApi)) $('scene-view').value = 'list'; if (!['compare','bridge'].includes($('scene-view').value)) lastNonCompareView = $('scene-view').value; if (['lens','compare','bridge'].includes($('scene-view').value)) $('explorer-options').open = false; syncSceneVisibility(); });
+  $('compare-toggle-btn')?.addEventListener('click', () => setCompareView($('scene-view').value !== 'compare'));
+  $('bridge-toggle-btn')?.addEventListener('click', () => setBridgeView($('scene-view').value !== 'bridge'));
+  $('compare-close-btn')?.addEventListener('click', () => setCompareView(false));
   function focusModelInput() {
     if (!state.model || state.model.state === 'quarantined') return;
     setDock('query', true); $('session-options').open = false;

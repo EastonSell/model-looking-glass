@@ -158,23 +158,29 @@
         : 'Logit lens: every captured block output, read through the model\u2019s own final norm and unembedding.';
       if (!chosen) return;
       const line = $('lens-jlens-status'), fit = info ? info.fit : null;
+      const adapted = !!(info && info.lens_basis === 'adapted');
+      const basisLabel = adapted
+        ? 'LoRA adapter ' + info.adapter_id + ' (scale ' + info.adapter_scale
+          + (info.adapter_rank_slice ? ', slice ' + info.adapter_rank_slice[0] + ':' + info.adapter_rank_slice[1] : '') + ')'
+        : 'this base model';
       let text = 'Checking\u2026', setup = false;
       if (info && !info.supported) text = info.reason;
-      else if (info && fit) text = 'Fitting on ' + fit.total + ' prompts. ' + info.fit_reason;
+      else if (info && fit) text = 'Fitting ' + (adapted ? 'adapter-scoped ' : '') + 'lens for ' + basisLabel + ' on ' + fit.total + ' prompts. ' + info.fit_reason;
       else if (info && info.lens) {
-        text = 'Lens ' + info.lens.origin + ': ' + info.lens.prompts + ' prompts'
+        text = (adapted ? 'Adapter-scoped lens for ' + basisLabel + ' (' : 'Lens ') + info.lens.origin + (adapted ? ')' : '')
+          + ': ' + info.lens.prompts + ' prompts'
           + (info.lens.positions ? ' (' + info.lens.positions.toLocaleString('en-US') + ' token positions)' : '') + ', '
-          + info.lens.layers + (info.lens.layers === 1 ? ' layer' : ' layers') + '. Saved for this model and reused next time it is loaded.';
+          + info.lens.layers + (info.lens.layers === 1 ? ' layer' : ' layers') + '. Saved for ' + basisLabel + ' and reused next time it is active.';
         setup = view.fitSetup && info.can_fit;
         if (view.fitSetup && !info.can_fit) text += ' ' + info.fit_reason;
       } else if (info) {
-        text = 'No Jacobian lens is fitted for this model yet. ' + info.fit_reason;
+        text = 'No ' + (adapted ? 'adapter-scoped ' : '') + 'Jacobian lens is fitted for ' + basisLabel + ' yet. ' + info.fit_reason;
         setup = info.can_fit;
       }
       line.textContent = text;
       $('lens-jlens-setup').hidden = !setup || view.fitting;
-      // Importing needs no GPU, so it is offered whenever a supported model is loaded and no lens is showing.
-      const importing = !!info && info.supported && !view.fitting && !fit && (!info.lens || view.fitSetup);
+      // Importing external jlens files is only for base-fixed models (reference files have no LoRA provenance).
+      const importing = !!info && info.supported && !adapted && !view.fitting && !fit && (!info.lens || view.fitSetup);
       $('lens-jlens-import').hidden = !importing;
       $('lens-jlens-text-field').hidden = $('lens-jlens-source').value !== 'text';
       $('lens-jlens-progress').hidden = !fit && !view.fitting;

@@ -16,6 +16,7 @@ import webbrowser
 from .app_storage import TraceStore
 from .app_reference import ReferenceVector
 from .app_experiment_jobs import EXPERIMENT_ACTIONS, ExperimentJobs
+from .app_hf_bridge import HFBridge, redact
 
 MAX_BODY = 8 * 1024 * 1024
 MAX_IMAGE = 4 * 1024 * 1024
@@ -28,6 +29,10 @@ STATIC_ROUTES = {
     "/app_scene.js": ("app_scene.js", "application/javascript; charset=utf-8"),
     "/app_lens.js": ("app_lens.js", "application/javascript; charset=utf-8"),
     "/app_field.js": ("app_field.js", "application/javascript; charset=utf-8"),
+    "/app_distill.js": ("app_distill.js", "application/javascript; charset=utf-8"),
+    "/app_compare.js": ("app_compare.js", "application/javascript; charset=utf-8"),
+    "/app_bridge.js": ("app_bridge.js", "application/javascript; charset=utf-8"),
+    "/app_compare.css": ("app_compare.css", "text/css; charset=utf-8"),
     "/app_lens.css": ("app_lens.css", "text/css; charset=utf-8"),
     "/favicon.svg": ("favicon.svg", "image/svg+xml"),
     "/vendor/three-0.128.0.min.js": ("vendor/three-0.128.0.min.js", "application/javascript; charset=utf-8"),
@@ -59,6 +64,8 @@ class AppState:
         self.reference = ReferenceVector()
         from .app_jlens import JacobianSession
         self.jlens = JacobianSession(lens_root)
+        self.hf = HFBridge()
+        self.comparison = None
         self._reference_binding = None
         self._reference_id = None
         self._live_binding = None  # Process-local capability; never accepted from JSON/export.
@@ -117,6 +124,9 @@ class AppState:
             return False, "A ready live model is required; unloading or quarantine disables experiments."
         if model.get("family") not in ("gpt2", "llama"):
             return False, "Fixed-forward experiments support GPT-2 and standard Llama only."
+        adapters = getattr(self.runtime, "adapters", None)
+        if adapters is not None and adapters.active_id is not None:
+            return False, "Deactivate the LoRA adapter first, or use Compare for interventions with an adapter."
         binding = getattr(self.runtime, "capture_binding", lambda: None)()
         if self._live_binding is None or binding is not self._live_binding:
             return False, "Run a fresh live capture from this model; imported or reloaded captures are read-only."
@@ -164,6 +174,48 @@ class AppState:
             raise ValueError(summary["reason"] if summary else "Keep a live reference vector first")
         source = self.store.reference_source(event, vector, max_bytes=self.reference.max_bytes)
         return {**self.reference.compare(source, offset, limit), "reference_id": reference_id, "capture_id": capture_id}
+
+    def adapters_post(self, action, data, resolved=None):
+        """Adapter changes under state.lock; downloads were resolved beforehand."""
+        if action == "load":
+            path, repo_id = resolved
+            record = self.runtime.load_adapter(path, adapter_id=data.get("adapter_id"), label=data.get("label"),
+                scale=data.get("scale", 1.0), repo_id=repo_id, subfolder=data.get("subfolder"))
+            return {**record, "adapter": record, **self.runtime.adapter_state()}
+        if action == "activate":
+            if set(data) - {"adapter_id", "scale"} or "adapter_id" not in data:
+                raise ValueError("Choose an adapter_id (or null for the base) and optional scale")
+            self.runtime.activate_adapter(data["adapter_id"], data.get("scale", 1.0))
+            return self.runtime.adapter_state()
+        if set(data) != {"adapter_id"}: raise ValueError("Choose an adapter_id to unload")
+        remaining = self.runtime.unload_adapter(data["adapter_id"])
+        return {"unloaded": data["adapter_id"], "hooks_remaining": remaining, **self.runtime.adapter_state()}
+
+    def research_post(self, path, data):
+        """Hugging Face, adapter and comparison routes; manages state.lock itself."""
+        if type(data) is not dict: raise ValueError("Expected a JSON object")
+        if path == "/api/bridge/analyze":
+            from .bridge_analysis import run_saved_analysis
+            return run_saved_analysis(data)
+        if path == "/api/hf/fetch":
+            return self.hf.fetch(data)  # Network only: the model stays usable meanwhile.
+        if path == "/api/compare":
+            from .app_compare import run_compare
+            with self.lock: return run_compare(self, data)
+        if path in DISTILL_POSTS:
+            from . import app_distill
+            with self.lock: return getattr(app_distill, DISTILL_POSTS[path])(self, data)
+        action, resolved = path.rsplit("/", 1)[1], None
+        if action == "load":
+            if set(data) - {"path_or_repo", "subfolder", "adapter_id", "label", "scale"}:
+                raise ValueError("Unknown adapter option")
+            for key in ("adapter_id", "label"):
+                if data.get(key) is not None: _text(data, key, 160)
+            from .app_adapters import validate_scale
+            validate_scale(data.get("scale", 1.0))
+            if self.runtime.info() is None: raise ValueError("load a base model first")
+            resolved = self.hf.resolve_adapter(data.get("path_or_repo"), data.get("subfolder"))
+        with self.lock: return self.adapters_post(action, data, resolved)
 
     def browse_models(self, data):
         from .app_discovery import browse_model_folders
@@ -230,13 +282,13 @@ class AppState:
         if action == "browse-models": return self.browse_models(data)
         if action == "unload":
             try: self.runtime.unload()
-            finally: self._live_binding = None
+            finally: self._live_binding = None; self.comparison = None
             return self.status()
         if action == "inspect": return self.runtime.inspect(_text(data, "path", 4096))
         if action == "demo":
             if data:
                 raise ValueError("The tiny demo takes no configuration; it is a fixed untrained CPU model")
-            answer = self.runtime.load_demo()
+            answer = self.runtime.load_demo(); self.comparison = None
             # Only a successful replacement retires the retained source/comparison.
             self.store.clear(); self._clear_experiment(); self._live_binding = None; self._capture_id = None
             return {"model": answer, "run": None}
@@ -252,7 +304,8 @@ class AppState:
                 if data["mode"] not in ("auto", "chat", "capture"):
                     raise ValueError("mode must be auto, chat or capture")
                 options["mode"] = data["mode"]
-            answer = self.runtime.load(_text(data, "path", 4096), **options)
+            if data.get("dtype") is not None: options["dtype"] = data["dtype"]
+            answer = self.runtime.load(_text(data, "path", 4096), **options); self.comparison = None
             self.store.clear(); self._clear_experiment(); self._live_binding = None; self._capture_id = None
             return answer
         if action == "chat":
@@ -351,6 +404,7 @@ class AppState:
             self._capture_id = secrets.token_hex(16)
             return self._run_summary()
         if action == "clear":
+            self.comparison = None
             self.store.clear(); self._clear_experiment(); self._live_binding = None; self._capture_id = None
             return self.status()
         raise ValueError("Unknown action")
@@ -361,6 +415,18 @@ def _text(data, key, limit, empty=False):
     if type(value) is not str or len(value) > limit or (not empty and not value.strip()):
         raise ValueError(f"{key} must be {'a nonempty' if not empty else 'a'} string of at most {limit} characters")
     return value
+
+
+DISTILL_POSTS = {"/api/adapters/analyze": "analyze_adapters", "/api/compare/lens": "run_lens",
+                 "/api/compare/sweep": "run_sweep", "/api/compare/triad": "run_triad",
+                 "/api/compare/superposition": "run_superposition",
+                 "/api/compare/batch": "run_batch_observatory"}
+RESEARCH_POSTS = frozenset({"/api/bridge/analyze", "/api/hf/fetch", "/api/adapters/load", "/api/adapters/activate",
+                            "/api/adapters/unload", "/api/compare", *DISTILL_POSTS})
+
+
+def _reject_constant(value):
+    raise ValueError("JSON numbers must be finite")
 
 
 def create_server(state, port=0):
@@ -377,6 +443,8 @@ def create_server(state, port=0):
 
         def _send(self, status, body, mime="application/json; charset=utf-8"):
             if not isinstance(body, bytes):
+                if type(body) is dict and type(body.get("error")) is str:
+                    body = {**body, "error": redact(body["error"])}
                 # Escape isolated surrogates without failing while handling an
                 # error whose text may contain a private path or prompt.
                 body = json.dumps(body, allow_nan=False, ensure_ascii=False).encode("utf-8", "backslashreplace")
@@ -425,6 +493,12 @@ def create_server(state, port=0):
                 if any(len(values) != 1 for values in query.values()): raise ValueError("Duplicate query parameter")
                 def number(key, default): return int(query.get(key, [str(default)])[0])
                 def optional_number(key): return number(key, 0) if key in query else None
+                if path == "/api/hf/presets":
+                    self._send(200, state.hf.presets()); return
+                if path == "/api/hf/datasets":
+                    if set(query) - {"repo_id", "config", "split", "offset", "limit", "q"}: raise ValueError("Unknown dataset option")
+                    self._send(200, state.hf.dataset(query.get("repo_id", [None])[0], query.get("config", [None])[0],
+                        query.get("split", [None])[0], number("offset", 0), number("limit", 20), query.get("q", [None])[0])); return
                 with state.lock:
                     if path == "/api/layer-map":
                         capture_id = query.get("capture_id", [None])[0]
@@ -436,7 +510,12 @@ def create_server(state, port=0):
                     if path in {"/api/experiment-events", "/api/experiment-tensor"}:
                         if query.get("experiment_id", [None])[0] is None or query["experiment_id"][0] != state._experiment_id:
                             raise ValueError("Comparison selection is stale; refresh before reading witnesses")
-                    if path == "/api/status": answer = state.status()
+                    if path == "/api/adapters": answer = state.runtime.adapter_state()
+                    elif path == "/api/compare/detail":
+                        from .app_compare import compare_detail
+                        answer = compare_detail(state, query.get("compare_id", [None])[0], optional_number("layer"),
+                            query.get("site", [None])[0], optional_number("position"), number("offset", 0), number("limit", 256))
+                    elif path == "/api/status": answer = state.status()
                     elif path == "/api/model-catalog": answer = state.model_catalog(
                         parse_qs(parsed.query, strict_parsing=True, keep_blank_values=True))
                     elif path == "/api/download":
@@ -469,7 +548,7 @@ def create_server(state, port=0):
         def do_POST(self):
             if not self._allowed(api=True): return
             path = urlsplit(self.path).path
-            if path not in {"/api/inspect", "/api/load", "/api/demo", "/api/unload", "/api/browse-models", "/api/run", "/api/chat", "/api/lens", "/api/jlens-status", "/api/jlens-fit-start", "/api/jlens-fit-step", "/api/jlens-fit-cancel", "/api/jlens-import", "/api/intervene", "/api/sensitivity", "/api/sensitivity-repeat", "/api/patch-preview", "/api/patch-cross-prompt", "/api/experiment-reserve", "/api/experiment-cancel", "/api/experiment-status", "/api/save", "/api/save-experiment", "/api/open", "/api/clear", "/api/pin-reference", "/api/clear-reference", "/api/download", "/api/cancel-download"}:
+            if path not in RESEARCH_POSTS and path not in {"/api/inspect", "/api/load", "/api/demo", "/api/unload", "/api/browse-models", "/api/run", "/api/chat", "/api/lens", "/api/jlens-status", "/api/jlens-fit-start", "/api/jlens-fit-step", "/api/jlens-fit-cancel", "/api/jlens-import", "/api/intervene", "/api/sensitivity", "/api/sensitivity-repeat", "/api/patch-preview", "/api/patch-cross-prompt", "/api/experiment-reserve", "/api/experiment-cancel", "/api/experiment-status", "/api/save", "/api/save-experiment", "/api/open", "/api/clear", "/api/pin-reference", "/api/clear-reference", "/api/download", "/api/cancel-download"}:
                 self._send(404, {"error": "Not found"}); return
             if self.headers.get("Transfer-Encoding") or len(self.headers.get_all("Content-Length", [])) != 1:
                 self._send(400, {"error": "A single bounded Content-Length is required"}); return
@@ -481,11 +560,13 @@ def create_server(state, port=0):
                     self._send(413, {"error": "Request body exceeds the limit"}); return
                 body = self.rfile.read(length)
                 if len(body) != length: raise ValueError("Incomplete request body")
-                data = json.loads(body)
+                data = json.loads(body, parse_constant=_reject_constant)
                 action = path.rsplit("/", 1)[1]
                 # Registry operations must remain available while a model forward
                 # holds state.lock; they store no prompts, tensors or results.
-                if action == "experiment-reserve":
+                if path in RESEARCH_POSTS:
+                    answer = state.research_post(path, data)
+                elif action == "experiment-reserve":
                     if type(data) is not dict or set(data) != {"action", "capture_id"}:
                         raise ValueError("Choose an experiment and current capture ID")
                     answer = state.experiment_jobs.reserve(data["action"], data["capture_id"])

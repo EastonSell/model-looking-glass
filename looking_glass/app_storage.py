@@ -18,6 +18,9 @@ from types import SimpleNamespace
 
 SCHEMA = "model-looking-glass-local-trace-v1"
 MAX_MANIFEST = 16 * 1024 * 1024
+# Decoder families sharing the self_attn/mlp layout, and their block lists.
+DECODER_PREFIXES = {"llama": "model.layers", "qwen2": "model.layers", "qwen3": "model.layers",
+                    "qwen2_5_vl": "model.language_model.layers", "qwen3_vl": "model.language_model.layers"}
 
 
 def _integer(value, name, minimum=0, maximum=2**31):
@@ -185,9 +188,9 @@ class TraceStore:
             elif family == "distilbert":
                 prefix = f"distilbert.transformer.layer.{layer}"
                 specs = {prefix: ("block", ((), (0,))), prefix + ".attention": ("attention", ((0,),)), prefix + ".ffn": ("ffn", ((),))}
-            elif family == "llama":
-                prefix = f"model.layers.{layer}"
-                specs = {prefix: ("llama_block", ((),)), prefix + ".self_attn": ("llama_attention", ((0,),)), prefix + ".mlp": ("llama_mlp", ((),))}
+            elif family in DECODER_PREFIXES:
+                prefix = f"{DECODER_PREFIXES[family]}.{layer}"
+                specs = {prefix: (f"{family}_block", ((),)), prefix + ".self_attn": (f"{family}_attention", ((0,),)), prefix + ".mlp": (f"{family}_mlp", ((),))}
             elif family == "vit":
                 legacy = f"vit.encoder.layer.{layer}"
                 prefix = f"vit.layers.{layer}"
@@ -382,8 +385,8 @@ class TraceStore:
             require(integers(positions) and len(set(positions)) == len(positions) and max(positions) < source[1], "Invalid token positions")
             model = self._run.get("model")
             family = model.get("family") if type(model) is dict else None
-            require(family in ("gpt2", "distilbert", "t5", "vit", "llama"), "Unknown retained adapter family")
-            if family in ("gpt2", "distilbert", "llama"):
+            require(family in ("gpt2", "distilbert", "t5", "vit", *DECODER_PREFIXES), "Unknown retained adapter family")
+            if family in ("gpt2", "distilbert", *DECODER_PREFIXES):
                 require(shape == [len(batches), len(positions), source[2]], "Unsupported retained vector layout")
                 if family == "distilbert":
                     require(len(batches) == len(positions) == 1, "DistilBERT requires singleton selected positions")
@@ -423,10 +426,10 @@ class TraceStore:
                 stack = path.split(".", 1)[0]
             prefixes = {"gpt2": f"transformer.h.{layer}", "distilbert": f"distilbert.transformer.layer.{layer}",
                         "t5": f"{stack}.block.{layer}", "vit": f"vit.encoder.layer.{layer}",
-                        "llama": f"model.layers.{layer}"}
+                        **{name: f"{base}.{layer}" for name, base in DECODER_PREFIXES.items()}}
             suffixes = {"gpt2": ("", ".attn", ".mlp"), "distilbert": ("", ".attention", ".ffn"),
                         "t5": ("", ".layer.0", ".layer.1" if stack == "encoder" else ".layer.2"),
-                        "vit": ("", ".attention", ".intermediate"), "llama": ("", ".self_attn", ".mlp")}
+                        "vit": ("", ".attention", ".intermediate"), **{name: ("", ".self_attn", ".mlp") for name in DECODER_PREFIXES}}
             allowed_paths = {prefixes[family] + suffix for suffix in suffixes[family]}
             if family == "vit":
                 allowed_paths.update(f"vit.layers.{layer}" + suffix for suffix in ("", ".attention", ".mlp.activation_fn"))
@@ -437,11 +440,11 @@ class TraceStore:
                         and all(type(index) is int for index in metadata["output_path"])
                         and metadata["output_path"] == expected_selector,
                         "ViT output selector contradicts the retained boundary")
-            if family == "llama":
+            if family in DECODER_PREFIXES:
                 output_path = metadata.get("output_path")
                 expected_path = [0] if path.endswith(".self_attn") else []
                 require(type(output_path) is list and all(type(index) is int for index in output_path)
-                        and output_path == expected_path, "Llama output selector contradicts the retained boundary")
+                        and output_path == expected_path, "Decoder output selector contradicts the retained boundary")
             if family == "vit":
                 stack = "image"
                 image = metadata.get("image_coordinate")

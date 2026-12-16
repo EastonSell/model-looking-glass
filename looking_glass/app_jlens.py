@@ -40,7 +40,7 @@ class JacobianSession:
         self.fingerprint, self.lens, self.fit = None, None, None
 
     def sync(self, identity):
-        """Point the session at the loaded model; load its saved lens if there is one."""
+        """Point the session at the loaded model/adapter state; load its saved lens if there is one."""
         if identity is None:
             self.reset()
             return
@@ -52,11 +52,35 @@ class JacobianSession:
         if path.is_file():
             try:
                 lens = jacobian_lens.JacobianLens.load(path)
+                jacobian_lens.verify_lens_binding(lens, identity, allow_cross_basis=False)
             except (ValueError, OSError, KeyError):
-                return           # an unreadable file is treated as no lens; refitting replaces it
-            if (lens.fingerprint == self.fingerprint and lens.layer_count == identity["layer_count"]
-                    and lens.width == identity["width"]):
-                self.lens = lens
+                return           # an unreadable or mismatched file is treated as no lens; refitting replaces it
+            self.lens = lens
+
+    def load_base_lens(self, identity):
+        """Load and validate the matching base-fixed lens for ``identity``, if one exists."""
+        if identity is None:
+            return None
+        base_fp = identity.get("base_fingerprint", identity["fingerprint"])
+        path = jacobian_lens.lens_path(self.root, base_fp)
+        if not path.is_file():
+            return None
+        try:
+            lens = jacobian_lens.JacobianLens.load(path)
+            base_identity = {
+                **identity,
+                "fingerprint": base_fp,
+                "base_fingerprint": base_fp,
+                "lens_basis": jacobian_lens.LENS_BASIS_BASE,
+                "adapter_id": None,
+                "adapter_weights_hash": None,
+                "adapter_scale": None,
+                "adapter_rank_slice": None,
+            }
+            jacobian_lens.verify_lens_binding(lens, base_identity, allow_cross_basis=False)
+        except (ValueError, OSError, KeyError):
+            return None
+        return lens
 
 
 def builtin_corpus():
@@ -69,9 +93,9 @@ def _identity(state):
     if model is None or model.get("state") != "ready":
         return None, "Load a model first."
     if model.get("family") not in jacobian_lens.FAMILIES:
-        return None, "The Jacobian lens supports GPT-2 and standard Llama."
+        return None, "The Jacobian lens supports GPT-2, standard Llama, Qwen2, Qwen3 and Qwen2.5-VL text decoders."
     if model.get("mode") == "chat" or model.get("dtype") != "float32":
-        return None, "Reload the model in Capture mode; the Jacobian lens needs float32 weights."
+        return None, "Reload the model in Capture mode with float32 weights; the Jacobian lens needs float32 weights."
     return state.runtime.jacobian_identity(), None
 
 
@@ -105,16 +129,43 @@ def status(state):
     if identity is None:
         return {"supported": False, "reason": reason, "lens": None, "fit": None, "can_fit": False, "fit_reason": reason}
     can_fit, fit_reason = _fit_gate(identity)
+    support = jacobian_lens.modality_support(identity["family"])
+    lens_basis = identity.get("lens_basis", jacobian_lens.LENS_BASIS_BASE)
+    base_lens_available = (session.lens is not None if lens_basis == jacobian_lens.LENS_BASIS_BASE
+                           else session.load_base_lens(identity) is not None)
+    scope = ("The Jacobian lens carries each layer's vector into the final layer's basis with an averaged "
+             "Jacobian fitted on text, then decodes it as the logit lens does. It follows the estimator of "
+             "Anthropic's reference implementation. It is still a read-out, not a causal explanation, and "
+             "its quality depends on the fitting text.")
+    if lens_basis == jacobian_lens.LENS_BASIS_ADAPTED:
+        slice_note = (f", rank_slice={identity['adapter_rank_slice']}"
+                      if identity.get("adapter_rank_slice") is not None else "")
+        scope = (scope + f" Adapter-scoped basis: bound to LoRA adapter {identity['adapter_id']!r} "
+                 f"(scale={identity['adapter_scale']}{slice_note}).")
+    if identity["family"] in ("qwen2_5_vl", "qwen3_vl"):
+        scope = scope + " " + support["visual_note"]
     return {"supported": True, "reason": None,
             "lens": None if session.lens is None else session.lens.summary(),
             "fit": _progress(session), "can_fit": can_fit, "fit_reason": fit_reason,
             "device": identity["device"], "width": identity["width"], "layer_count": identity["layer_count"],
+            "fingerprint": identity["fingerprint"],
+            "base_fingerprint": identity.get("base_fingerprint", identity["fingerprint"]),
+            "lens_basis": lens_basis,
+            "adapter_id": identity.get("adapter_id"),
+            "adapter_weights_hash": identity.get("adapter_weights_hash"),
+            "adapter_scale": identity.get("adapter_scale"),
+            "adapter_rank_slice": identity.get("adapter_rank_slice"),
+            "site": identity.get("site", jacobian_lens.SITE_BLOCK_OUTPUT),
+            "estimator_mode": identity.get("estimator_mode", jacobian_lens.ESTIMATOR_FULL_EXACT),
+            "base_lens_available": base_lens_available,
+            "modality_scope": support["modality_scope"],
+            "text_decoder_supported": support["text_decoder_supported"],
+            "visual_tokens_supported": support["visual_tokens_supported"],
+            "decoder_path": support["decoder_path"],
+            "visual_note": support["visual_note"],
             "backward_passes": jacobian_lens.backward_passes(identity["width"]),
             "default_prompts": DEFAULT_PROMPTS, "max_prompts": MAX_PROMPTS,
-            "scope": "The Jacobian lens carries each layer's vector into the final layer's basis with an averaged "
-                     "Jacobian fitted on text, then decodes it as the logit lens does. It follows the estimator of "
-                     "Anthropic's reference implementation. It is still a read-out, not a causal explanation, and "
-                     "its quality depends on the fitting text."}
+            "scope": scope}
 
 
 def start(state, data):
@@ -140,8 +191,17 @@ def start(state, data):
     require(prompts, f"No passage is longer than {jacobian_lens.SKIP_FIRST + 1} tokens; add longer text. "
                      "Separate passages with a blank line.")
     session.fit = {"id": secrets.token_hex(16), "prompts": prompts, "next": 0, "dim_batch": dim_batch, "seconds": None,
-                   "state": jacobian_lens.LensFit(identity["fingerprint"], identity["family"],
-                                                  identity["layer_count"], identity["width"])}
+                   "state": jacobian_lens.LensFit(
+                       identity["fingerprint"], identity["family"],
+                       identity["layer_count"], identity["width"],
+                       base_fingerprint=identity.get("base_fingerprint", identity["fingerprint"]),
+                       adapter_id=identity.get("adapter_id"),
+                       adapter_weights_hash=identity.get("adapter_weights_hash"),
+                       adapter_scale=identity.get("adapter_scale"),
+                       adapter_rank_slice=identity.get("adapter_rank_slice"),
+                       site=identity.get("site", jacobian_lens.SITE_BLOCK_OUTPUT),
+                       estimator_mode=identity.get("estimator_mode", jacobian_lens.ESTIMATOR_FULL_EXACT),
+                   )}
     return status(state)
 
 
@@ -158,8 +218,10 @@ def step(state, data):
         token_ids = fit["prompts"][fit["next"]]
         began = time.perf_counter()
         try:
-            jacobians, valid = state.runtime.jacobian_fit_prompt(token_ids, fit["dim_batch"])
-            fit["state"].add(jacobians, valid)
+            jacobians, valid = state.runtime.jacobian_fit_prompt(
+                token_ids, fit["dim_batch"], expected_fingerprint=session.fingerprint,
+            )
+            fit["state"].add(jacobians, valid, token_ids=token_ids)
         except ValueError:
             fit["state"].skipped += 1      # for example a prompt the model's context cannot hold
         fit["seconds"] = time.perf_counter() - began
@@ -179,6 +241,8 @@ def import_file(state, data):
     identity, reason = _identity(state)
     session.sync(identity)
     require(identity is not None, reason)
+    require(identity.get("lens_basis", jacobian_lens.LENS_BASIS_BASE) == jacobian_lens.LENS_BASIS_BASE,
+            "Imported reference lenses have no LoRA adapter provenance; deactivate the LoRA adapter first")
     require(session.fit is None, "Stop the fit in progress before importing a lens")
     lens = jacobian_lens.JacobianLens.from_reference_file(
         Path(data["path"]).expanduser(), fingerprint=identity["fingerprint"], family=identity["family"],
@@ -196,11 +260,39 @@ def cancel(state, data):
     return status(state)
 
 
-def transport_for(state):
-    """The fitted lens for the loaded model, or raise with what to do."""
+def transport_with_binding(state, *, allow_cross_basis=False):
+    """Return ``(lens, binding)`` for the loaded model/adapter state, refusing silent cross-basis reuse."""
+    require(type(allow_cross_basis) is bool, "allow_cross_basis must be a boolean")
     session = state.jlens
     identity, reason = _identity(state)
     session.sync(identity)
     require(identity is not None, reason)
-    require(session.lens is not None, "No Jacobian lens is fitted for this model yet. Fit one first.")
-    return session.lens
+    if session.lens is not None:
+        binding = jacobian_lens.verify_lens_binding(session.lens, identity, allow_cross_basis=False)
+        return session.lens, binding
+    if identity.get("lens_basis") == jacobian_lens.LENS_BASIS_ADAPTED:
+        base_lens = session.load_base_lens(identity)
+        if allow_cross_basis:
+            require(base_lens is not None,
+                    "No base-fixed Jacobian lens is fitted for this base model to use for cross-basis projection.")
+            binding = jacobian_lens.verify_lens_binding(base_lens, identity, allow_cross_basis=True)
+            return base_lens, binding
+        adapter_id = identity["adapter_id"]
+        scale = identity["adapter_scale"]
+        if base_lens is not None:
+            raise ValueError(
+                f"No adapter-scoped Jacobian lens is fitted for active LoRA adapter {adapter_id!r} "
+                f"(scale={scale}); the saved lens is fitted on base weights only. Fit an adapter-scoped lens, "
+                "deactivate the LoRA adapter, or explicitly request allow_cross_basis=true."
+            )
+        raise ValueError(
+            f"No adapter-scoped Jacobian lens is fitted for active LoRA adapter {adapter_id!r} "
+            f"(scale={scale}) yet. Fit one first."
+        )
+    raise ValueError("No Jacobian lens is fitted for this model yet. Fit one first.")
+
+
+def transport_for(state):
+    """The exact-basis fitted lens for the loaded model/adapter state, or raise with what to do."""
+    lens, _ = transport_with_binding(state, allow_cross_basis=False)
+    return lens

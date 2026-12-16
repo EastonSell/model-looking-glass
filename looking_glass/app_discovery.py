@@ -20,9 +20,12 @@ MAX_CONFIG_BYTES = 64 * 1024
 MAX_TOTAL_CONFIG_BYTES = 2 * 1024 * 1024
 HEADS = {"gpt2": "GPT2LMHeadModel", "t5": "T5ForConditionalGeneration",
          "distilbert": "DistilBertForMaskedLM", "vit": "ViTForImageClassification",
-         "llama": "LlamaForCausalLM"}
+         "llama": "LlamaForCausalLM", "qwen2": "Qwen2ForCausalLM", "qwen3": "Qwen3ForCausalLM",
+         "qwen2_5_vl": "Qwen2_5_VLForConditionalGeneration", "qwen3_vl": "Qwen3VLForConditionalGeneration"}
 LABELS = {"gpt2": "GPT-2", "t5": "T5", "distilbert": "DistilBERT masked LM",
-          "vit": "ViT classifier", "llama": "Standard Llama"}
+          "vit": "ViT classifier", "llama": "Standard Llama",
+          "qwen2": "Qwen2 / Qwen2.5", "qwen3": "Qwen3",
+          "qwen2_5_vl": "Qwen2.5-VL (text decoder)", "qwen3_vl": "Qwen3-VL (text decoder)"}
 
 
 def _candidate(status, reason, family=None, architecture=None):

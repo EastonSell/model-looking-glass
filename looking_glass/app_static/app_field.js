@@ -424,5 +424,370 @@
     return {setData, setSelected, setActive, depth: () => state.depth};
   }
 
-  global.MLGField = {create, hash, normalizedEntropy, blendTokens, allocateRows, tile, columnChars, resolvedAt, ROWS};
+  /* ---------- saved donor-key replay & exploratory Dark-Memory view (#33) ---------- */
+
+  const DONOR_REPLAY_FORMAT = 'model-looking-glass-donor-replay-v1';
+  const DARK_MEMORY_DISCLAIMER =
+    'Exploratory visualization label ("Dark Memory") tied to a predeclared operational endpoint. ' +
+    'Falling entropy, sharper token rows, or settling animation alone is NOT evidence of latent memory recovery or causal transfer. ' +
+    'Read-only saved evaluation replay only; no automatic live GPU injection is performed.';
+  const REQUIRED_REPLAY_TRACKS = ['baseline', 'no_op', 'shuffled_anchor', 'random_subspace', 'bridged_edit'];
+  const REPLAY_TRACK_LABELS = {
+    baseline: 'Baseline (Unedited)',
+    no_op: 'No-Op Control',
+    shuffled_anchor: 'Shuffled-Anchor Null',
+    random_subspace: 'Random-Subspace Null',
+    bridged_edit: 'Bridged Donor-Key Edit',
+  };
+
+  function isHex64(value) {
+    return typeof value === 'string' && /^[0-9a-f]{64}$/.test(value);
+  }
+
+  function validateDonorReplay(payload) {
+    if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+      throw new Error('Saved donor-key replay must be a JSON object');
+    }
+    if (payload.live_gpu_injection === true) {
+      throw new Error('Automatic live GPU injection from visualization is prohibited; load a saved replay only');
+    }
+    if (payload.format !== DONOR_REPLAY_FORMAT) {
+      throw new Error(`Unsupported replay format; expected ${DONOR_REPLAY_FORMAT}`);
+    }
+    if (!isHex64(payload.run_fingerprint)) {
+      throw new Error('run_fingerprint must be a 64-character lowercase hex SHA-256');
+    }
+    const rx = payload.receiver;
+    if (!rx || typeof rx !== 'object' || !isHex64(rx.model_fingerprint)
+        || typeof rx.family !== 'string' || !rx.family.trim()
+        || typeof rx.site !== 'string' || !rx.site.trim()
+        || !Number.isInteger(rx.layer) || rx.layer < 0
+        || typeof rx.scale !== 'number' || !Number.isFinite(rx.scale)) {
+      throw new Error('receiver must declare valid model_fingerprint, family, site, layer, and finite scale');
+    }
+    if (typeof payload.operational_endpoint !== 'string' || !payload.operational_endpoint.trim()) {
+      throw new Error('operational_endpoint must be a predeclared nonempty string');
+    }
+    if (!Number.isInteger(payload.vocabulary_size) || payload.vocabulary_size < 2) {
+      throw new Error('vocabulary_size must be an integer >= 2');
+    }
+    if (!Array.isArray(payload.layers) || payload.layers.length < 1
+        || payload.layers.some((l) => !Number.isInteger(l) || l < 0)) {
+      throw new Error('layers must be a nonempty list of nonnegative integers');
+    }
+    const replays = payload.replays;
+    if (!replays || typeof replays !== 'object') {
+      throw new Error('replays object is required');
+    }
+    for (const track of REQUIRED_REPLAY_TRACKS) {
+      const series = replays[track];
+      if (!Array.isArray(series) || series.length !== payload.layers.length) {
+        throw new Error(`replays.${track} must provide one entry per declared layer`);
+      }
+      for (let i = 0; i < series.length; i++) {
+        const pt = series[i];
+        if (!pt || typeof pt !== 'object' || pt.layer_index !== payload.layers[i]
+            || !Array.isArray(pt.top)
+            || typeof pt.entropy !== 'number' || !Number.isFinite(pt.entropy) || pt.entropy < 0
+            || typeof pt.target_answer_prob !== 'number' || !Number.isFinite(pt.target_answer_prob)
+            || pt.target_answer_prob < 0 || pt.target_answer_prob > 1
+            || typeof pt.effect_size !== 'number' || !Number.isFinite(pt.effect_size)) {
+          throw new Error(`Invalid layer entry in replays.${track}[${i}]`);
+        }
+      }
+    }
+    const ev = payload.evidence_link;
+    if (!ev || typeof ev !== 'object'
+        || !['pass', 'fail', 'inconclusive', 'missing'].includes(ev.gate_status)) {
+      throw new Error('evidence_link with valid gate_status (pass|fail|inconclusive|missing) is required');
+    }
+    return payload;
+  }
+
+  function sampleReplayAtDepth(payload, depthFloat) {
+    const valid = validateDonorReplay(payload);
+    const maxIdx = valid.layers.length - 1;
+    const clamped = Math.max(0, Math.min(maxIdx, Number.isFinite(depthFloat) ? depthFloat : maxIdx));
+    const lo = Math.floor(clamped);
+    const hi = Math.min(maxIdx, lo + 1);
+    const frac = clamped - lo;
+    const lerp = (a, b) => a * (1 - frac) + b * frac;
+
+    const tracks = {};
+    for (const key of REQUIRED_REPLAY_TRACKS) {
+      const lowPt = valid.replays[key][lo];
+      const highPt = valid.replays[key][hi];
+      const entropy = lerp(lowPt.entropy, highPt.entropy);
+      tracks[key] = {
+        key,
+        label: REPLAY_TRACK_LABELS[key],
+        top: blendTokens(lowPt.top, highPt.top, frac),
+        entropy,
+        uncertainty: normalizedEntropy(entropy, valid.vocabulary_size),
+        target_answer_prob: lerp(lowPt.target_answer_prob, highPt.target_answer_prob),
+        effect_size: lerp(lowPt.effect_size, highPt.effect_size),
+      };
+    }
+
+    const base = tracks.baseline;
+    const noop = tracks.no_op;
+    const shuf = tracks.shuffled_anchor;
+    const rand = tracks.random_subspace;
+    const edit = tracks.bridged_edit;
+
+    const deltaEntropy = edit.entropy - base.entropy;
+    const deltaAnswerProb = edit.target_answer_prob - base.target_answer_prob;
+    const vsShuffledNull = edit.effect_size - shuf.effect_size;
+    const vsRandomNull = edit.effect_size - rand.effect_size;
+    const noOpDrift = Math.abs(noop.target_answer_prob - base.target_answer_prob)
+      + Math.abs(noop.entropy - base.entropy);
+    const noOpDriftLayers = valid.layers.filter((layer, i) => {
+      const b = valid.replays.baseline[i];
+      const n = valid.replays.no_op[i];
+      return n.target_answer_prob !== b.target_answer_prob || n.entropy !== b.entropy
+        || n.effect_size !== b.effect_size || JSON.stringify(n.top) !== JSON.stringify(b.top);
+    });
+    const ev = valid.evidence_link;
+    const finite = (x) => typeof x === 'number' && Number.isFinite(x);
+    const hasDamage = finite(ev.off_target_damage_mean) && finite(ev.off_target_damage_budget);
+    const damageBreach = ev.observed_damage_breach === true ||
+      (hasDamage && ev.off_target_damage_mean > ev.off_target_damage_budget);
+    const damageState = damageBreach ? 'fail' : (hasDamage ? 'within_observed_budget' : 'unknown');
+    const adverseOutcome = edit.effect_size < 0 || deltaAnswerProb < 0 || damageBreach;
+    const entropyFellWithoutTransfer = deltaEntropy < 0 && valid.evidence_link.gate_status !== 'pass';
+
+    return {
+      format: DONOR_REPLAY_FORMAT,
+      depth: clamped,
+      layer_low: valid.layers[lo],
+      layer_high: valid.layers[hi],
+      receiver: valid.receiver,
+      run_fingerprint: valid.run_fingerprint,
+      operational_endpoint: valid.operational_endpoint,
+      measurement: valid.measurement || 'Measurement unspecified; replay probabilities do not establish answer success.',
+      evidence_link: valid.evidence_link,
+      disclaimer: DARK_MEMORY_DISCLAIMER,
+      tracks,
+      diagnostics: {
+        delta_entropy: deltaEntropy,
+        delta_answer_prob: deltaAnswerProb,
+        effect_minus_shuffled: vsShuffledNull,
+        effect_minus_random: vsRandomNull,
+        no_op_drift: noOpDrift,
+        no_op_drift_warning: noOpDriftLayers.length > 0,
+        no_op_drift_layers: noOpDriftLayers,
+        damage_state: damageState,
+        adverse_outcome: adverseOutcome,
+        entropy_fell_without_transfer: entropyFellWithoutTransfer,
+      },
+    };
+  }
+
+  const DONOR_REPLAY_FIXTURES = {
+    exploratory_pass: {
+      format: DONOR_REPLAY_FORMAT,
+      run_fingerprint: 'a'.repeat(64),
+      operational_endpoint: 'receiver_target_answer_prob_margin_v1',
+      vocabulary_size: 1000,
+      layers: [0, 1, 2],
+      receiver: {
+        model_fingerprint: 'b'.repeat(64),
+        family: 'qwen3',
+        site: 'block',
+        layer: 1,
+        scale: 1.0,
+      },
+      replays: {
+        baseline: [
+          { layer_index: 0, top: [{ token_id: 1, text: ' London', probability: 0.40 }], entropy: 3.1, target_answer_prob: 0.08, effect_size: 0.0 },
+          { layer_index: 1, top: [{ token_id: 1, text: ' London', probability: 0.55 }], entropy: 2.2, target_answer_prob: 0.10, effect_size: 0.0 },
+          { layer_index: 2, top: [{ token_id: 1, text: ' London', probability: 0.72 }], entropy: 1.4, target_answer_prob: 0.11, effect_size: 0.0 },
+        ],
+        no_op: [
+          { layer_index: 0, top: [{ token_id: 1, text: ' London', probability: 0.40 }], entropy: 3.1, target_answer_prob: 0.08, effect_size: 0.0 },
+          { layer_index: 1, top: [{ token_id: 1, text: ' London', probability: 0.55 }], entropy: 2.2, target_answer_prob: 0.10, effect_size: 0.0 },
+          { layer_index: 2, top: [{ token_id: 1, text: ' London', probability: 0.72 }], entropy: 1.4, target_answer_prob: 0.11, effect_size: 0.0 },
+        ],
+        shuffled_anchor: [
+          { layer_index: 0, top: [{ token_id: 1, text: ' London', probability: 0.39 }], entropy: 3.15, target_answer_prob: 0.08, effect_size: 0.01 },
+          { layer_index: 1, top: [{ token_id: 1, text: ' London', probability: 0.49 }], entropy: 2.45, target_answer_prob: 0.12, effect_size: 0.02 },
+          { layer_index: 2, top: [{ token_id: 1, text: ' London', probability: 0.65 }], entropy: 1.65, target_answer_prob: 0.13, effect_size: 0.02 },
+        ],
+        random_subspace: [
+          { layer_index: 0, top: [{ token_id: 1, text: ' London', probability: 0.38 }], entropy: 3.20, target_answer_prob: 0.07, effect_size: -0.01 },
+          { layer_index: 1, top: [{ token_id: 1, text: ' London', probability: 0.47 }], entropy: 2.55, target_answer_prob: 0.11, effect_size: 0.01 },
+          { layer_index: 2, top: [{ token_id: 1, text: ' London', probability: 0.63 }], entropy: 1.70, target_answer_prob: 0.12, effect_size: 0.01 },
+        ],
+        bridged_edit: [
+          { layer_index: 0, top: [{ token_id: 1, text: ' London', probability: 0.40 }], entropy: 3.1, target_answer_prob: 0.08, effect_size: 0.0 },
+          { layer_index: 1, top: [{ token_id: 2, text: ' Paris', probability: 0.48 }], entropy: 2.0, target_answer_prob: 0.48, effect_size: 0.38 },
+          { layer_index: 2, top: [{ token_id: 2, text: ' Paris', probability: 0.78 }], entropy: 1.1, target_answer_prob: 0.78, effect_size: 0.67 },
+        ],
+      },
+      evidence_link: {
+        gate_status: 'pass',
+        evidence_fingerprint: 'c'.repeat(64),
+        off_target_damage_mean: 0.008,
+        off_target_damage_budget: 0.05,
+        observed_damage_breach: false,
+        display_text: 'Pass on held-out factual swap concepts (damage within budget).',
+      },
+    },
+    entropy_drop_false_positive: {
+      format: DONOR_REPLAY_FORMAT,
+      run_fingerprint: 'd'.repeat(64),
+      operational_endpoint: 'receiver_target_answer_prob_margin_v1',
+      vocabulary_size: 1000,
+      layers: [0, 1, 2],
+      receiver: {
+        model_fingerprint: 'e'.repeat(64),
+        family: 'qwen3',
+        site: 'block',
+        layer: 1,
+        scale: 2.5,
+      },
+      replays: {
+        baseline: [
+          { layer_index: 0, top: [{ token_id: 1, text: ' London', probability: 0.40 }], entropy: 3.0, target_answer_prob: 0.25, effect_size: 0.0 },
+          { layer_index: 1, top: [{ token_id: 1, text: ' London', probability: 0.55 }], entropy: 2.3, target_answer_prob: 0.28, effect_size: 0.0 },
+          { layer_index: 2, top: [{ token_id: 1, text: ' London', probability: 0.68 }], entropy: 1.7, target_answer_prob: 0.30, effect_size: 0.0 },
+        ],
+        no_op: [
+          { layer_index: 0, top: [{ token_id: 1, text: ' London', probability: 0.40 }], entropy: 3.0, target_answer_prob: 0.25, effect_size: 0.0 },
+          { layer_index: 1, top: [{ token_id: 1, text: ' London', probability: 0.55 }], entropy: 2.3, target_answer_prob: 0.28, effect_size: 0.0 },
+          { layer_index: 2, top: [{ token_id: 1, text: ' London', probability: 0.68 }], entropy: 1.7, target_answer_prob: 0.30, effect_size: 0.0 },
+        ],
+        shuffled_anchor: [
+          { layer_index: 0, top: [{ token_id: 1, text: ' London', probability: 0.39 }], entropy: 3.0, target_answer_prob: 0.24, effect_size: -0.01 },
+          { layer_index: 1, top: [{ token_id: 9, text: ' the', probability: 0.80 }], entropy: 0.9, target_answer_prob: 0.05, effect_size: -0.23 },
+          { layer_index: 2, top: [{ token_id: 9, text: ' the', probability: 0.92 }], entropy: 0.4, target_answer_prob: 0.03, effect_size: -0.27 },
+        ],
+        random_subspace: [
+          { layer_index: 0, top: [{ token_id: 1, text: ' London', probability: 0.39 }], entropy: 3.0, target_answer_prob: 0.24, effect_size: -0.01 },
+          { layer_index: 1, top: [{ token_id: 9, text: ' the', probability: 0.78 }], entropy: 1.0, target_answer_prob: 0.06, effect_size: -0.22 },
+          { layer_index: 2, top: [{ token_id: 9, text: ' the', probability: 0.90 }], entropy: 0.45, target_answer_prob: 0.04, effect_size: -0.26 },
+        ],
+        bridged_edit: [
+          { layer_index: 0, top: [{ token_id: 1, text: ' London', probability: 0.40 }], entropy: 3.0, target_answer_prob: 0.25, effect_size: 0.0 },
+          { layer_index: 1, top: [{ token_id: 9, text: ' the', probability: 0.88 }], entropy: 0.6, target_answer_prob: 0.04, effect_size: -0.24 },
+          { layer_index: 2, top: [{ token_id: 9, text: ' the', probability: 0.97 }], entropy: 0.2, target_answer_prob: 0.02, effect_size: -0.28 },
+        ],
+      },
+      evidence_link: {
+        gate_status: 'fail',
+        evidence_fingerprint: 'f'.repeat(64),
+        off_target_damage_mean: 0.31,
+        off_target_damage_budget: 0.05,
+        observed_damage_breach: true,
+        display_text: 'Fail: entropy collapsed onto generic token "the" while target accuracy dropped and off-target damage breached budget.',
+      },
+    },
+  };
+
+  function bindDonorReplayUI() {
+    if (typeof document === 'undefined') return;
+    const panel = document.getElementById('field-donor-replay');
+    if (!panel || panel.dataset.bound === '1') return;
+    panel.dataset.bound = '1';
+
+    let loaded = null;
+    const $ = (id) => document.getElementById(id);
+
+    function renderSnapshot(depthVal) {
+      const box = $('field-replay-body');
+      const status = $('field-replay-status');
+      if (!box) return;
+      if (!loaded) { box.hidden = true; return; }
+      try {
+        const snap = sampleReplayAtDepth(loaded, depthVal);
+        box.hidden = false;
+        if (status) { status.hidden = true; status.textContent = ''; }
+        if ($('field-replay-disclaimer')) $('field-replay-disclaimer').textContent = snap.disclaimer;
+        const meta = $('field-replay-meta');
+        if (meta) {
+          meta.replaceChildren();
+          const pill = (cls, text) => { const s = document.createElement('span'); s.className = `mlg-pill ${cls}`; s.textContent = text; return s; };
+          const gs = snap.evidence_link.gate_status;
+          meta.append(
+            pill(gs === 'pass' ? 'ok' : gs === 'fail' ? 'err' : 'warn', `Evidence Gate: ${gs.toUpperCase()}`),
+            pill('', `Receiver: ${snap.receiver.family} · ${snap.receiver.site} L${snap.receiver.layer} · scale=${snap.receiver.scale}`),
+            pill('', `Run: ${snap.run_fingerprint.slice(0, 12)}`),
+            pill('', `Endpoint: ${snap.operational_endpoint}`),
+            pill('warn', `Measurement: ${snap.measurement}`),
+            pill(snap.diagnostics.damage_state === 'fail' ? 'err' : snap.diagnostics.damage_state === 'unknown' ? 'warn' : 'ok',
+              `Off-target damage: ${snap.evidence_link.off_target_damage_mean ?? '—'} / budget ${snap.evidence_link.off_target_damage_budget ?? '—'}`),
+          );
+          if (snap.diagnostics.damage_state === 'unknown') meta.append(pill('warn', 'Off-target damage UNKNOWN'));
+          if (snap.diagnostics.no_op_drift_warning) meta.append(pill('warn', `No-op drift at layers: ${snap.diagnostics.no_op_drift_layers.map((l) => `L${l}`).join(', ')} (current depth: ${snap.diagnostics.no_op_drift})`));
+          if (snap.diagnostics.adverse_outcome) meta.append(pill('err', 'ADVERSE OUTCOME PRESERVED'));
+          if (snap.diagnostics.entropy_fell_without_transfer) meta.append(pill('warn', 'Entropy fell WITHOUT passing transfer gate'));
+        }
+        const tbody = $('field-replay-tbody');
+        if (tbody) {
+          tbody.replaceChildren();
+          for (const key of REQUIRED_REPLAY_TRACKS) {
+            const tr = document.createElement('tr');
+            const t = snap.tracks[key];
+            const topTok = t.top[0] ? `${t.top[0].text} (${(t.top[0].probability * 100).toFixed(1)}%)` : '—';
+            for (const txt of [
+              t.label,
+              topTok,
+              `${(t.target_answer_prob * 100).toFixed(1)}%`,
+              t.entropy.toFixed(3),
+              t.effect_size.toFixed(4),
+            ]) {
+              const td = document.createElement('td');
+              td.textContent = txt;
+              tr.append(td);
+            }
+            tbody.append(tr);
+          }
+        }
+      } catch (err) {
+        if (status) { status.hidden = false; status.textContent = err.message || String(err); }
+      }
+    }
+
+    const scrub = $('field-replay-depth');
+    const loadPayload = (obj) => {
+      loaded = validateDonorReplay(obj);
+      if (scrub) {
+        scrub.max = String(Math.max(0, loaded.layers.length - 1));
+        scrub.value = String(Math.max(0, loaded.layers.length - 1));
+      }
+      renderSnapshot(Number(scrub ? scrub.value : loaded.layers.length - 1));
+    };
+
+    $('field-replay-fixture')?.addEventListener('change', (ev) => {
+      const fx = DONOR_REPLAY_FIXTURES[ev.target.value];
+      if (fx) {
+        if ($('field-replay-json')) $('field-replay-json').value = JSON.stringify(fx, null, 2);
+        loadPayload(fx);
+      }
+    });
+    $('field-replay-load')?.addEventListener('click', () => {
+      const status = $('field-replay-status');
+      try {
+        loadPayload(JSON.parse(($('field-replay-json')?.value || '').trim()));
+      } catch (err) {
+        if (status) { status.hidden = false; status.textContent = `Invalid saved replay: ${err.message || err}`; }
+      }
+    });
+    scrub?.addEventListener('input', () => renderSnapshot(Number(scrub.value)));
+  }
+
+  if (typeof document !== 'undefined') {
+    if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', bindDonorReplayUI);
+    else bindDonorReplayUI();
+  }
+
+  const exported = {
+    create, hash, normalizedEntropy, blendTokens, allocateRows, tile, columnChars, resolvedAt, ROWS,
+    DONOR_REPLAY_FORMAT, DARK_MEMORY_DISCLAIMER, REQUIRED_REPLAY_TRACKS, DONOR_REPLAY_FIXTURES,
+    validateDonorReplay, sampleReplayAtDepth,
+  };
+  global.MLGField = exported;
+  if (typeof module !== 'undefined' && module.exports) {
+    module.exports = exported;
+  }
 })(typeof window !== 'undefined' ? window : globalThis);

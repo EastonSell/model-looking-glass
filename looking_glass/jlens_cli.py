@@ -55,7 +55,8 @@ def compare_methods(state, prompts=EVALUATION_PROMPTS):
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description="Fit and check a Jacobian lens for a local GPT-2 or Llama checkpoint")
+    parser = argparse.ArgumentParser(
+        description="Fit and check a Jacobian lens for a local GPT-2, Llama, Qwen2, Qwen3 or Qwen2.5-VL (text decoder) checkpoint")
     parser.add_argument("--checkpoint", required=True, type=Path, help="Local checkpoint folder, as loaded in the app")
     parser.add_argument("--device", default="auto", help="auto, cpu or cuda:N (default auto prefers CUDA)")
     parser.add_argument("--prompts", type=int, default=40, help="Number of fitting prompts (default 40)")
@@ -65,6 +66,10 @@ def main(argv=None):
     parser.add_argument("--allow-cpu", action="store_true", help="Fit on CPU even for a wide model (slow)")
     parser.add_argument("--skip-compare", action="store_true", help="Do not run the logit-vs-Jacobian comparison")
     parser.add_argument("--import-lens", type=Path, help="Use a lens file fitted elsewhere with Anthropic's jlens library instead of fitting")
+    parser.add_argument("--adapter", type=Path, help="Optional local PEFT LoRA adapter folder to fit an adapter-scoped Jacobian lens")
+    parser.add_argument("--adapter-id", help="Optional adapter_id label when --adapter is supplied")
+    parser.add_argument("--adapter-scale", type=float, default=1.0, help="LoRA scale when --adapter is supplied (default 1.0)")
+    parser.add_argument("--adapter-rank-slice", help="Optional singular rank slice START:END when --adapter is supplied")
     parser.add_argument("--report", type=Path, help="Also write the report as JSON to this file")
     args = parser.parse_args(argv)
 
@@ -74,10 +79,34 @@ def main(argv=None):
 
     state = AppState(export_root=tempfile.mkdtemp(prefix="mlg-jlens-"), lens_root=args.lens_dir)
     loaded = state.post("load", {"path": str(args.checkpoint), "device": args.device, "mode": "capture"})
+    if args.adapter is not None:
+        rank_slice = None
+        if args.adapter_rank_slice is not None:
+            parts = args.adapter_rank_slice.split(":")
+            if len(parts) != 2 or not all(p.isdigit() for p in parts):
+                print("--adapter-rank-slice must be START:END with nonnegative integers", file=sys.stderr)
+                return 2
+            rank_slice = [int(parts[0]), int(parts[1])]
+        record = state.runtime.load_adapter(str(args.adapter), adapter_id=args.adapter_id, scale=args.adapter_scale)
+        state.runtime.activate_adapter(record["adapter_id"], scale=args.adapter_scale, rank_slice=rank_slice)
+    elif args.adapter_rank_slice is not None:
+        print("--adapter-rank-slice requires --adapter", file=sys.stderr)
+        return 2
     identity = state.runtime.jacobian_identity()
     device = identity["device"]
     report = {"torch": torch.__version__, "device": loaded.get("device"), "family": identity["family"],
               "layers": identity["layer_count"], "width": identity["width"],
+              "fingerprint": identity["fingerprint"],
+              "base_fingerprint": identity["base_fingerprint"],
+              "lens_basis": identity["lens_basis"],
+              "adapter_id": identity["adapter_id"],
+              "adapter_weights_hash": identity["adapter_weights_hash"],
+              "adapter_scale": identity["adapter_scale"],
+              "adapter_rank_slice": identity["adapter_rank_slice"],
+              "modality_scope": identity["modality_scope"],
+              "text_decoder_supported": identity["text_decoder_supported"],
+              "visual_tokens_supported": identity["visual_tokens_supported"],
+              "decoder_path": identity["decoder_path"],
               "backward_passes_per_prompt": jacobian_lens.backward_passes(identity["width"], args.dim_batch)}
     if device == "cuda":
         report["gpu"] = torch.cuda.get_device_name(state.runtime._device)
@@ -109,19 +138,30 @@ def main(argv=None):
                                    "largest_entry": scale, "ok": difference <= 1e-3 * max(1.0, scale)}
     print(json.dumps({"batch_consistency": report["batch_consistency"]}), flush=True)
 
-    fit = jacobian_lens.LensFit(identity["fingerprint"], identity["family"], identity["layer_count"], identity["width"])
+    fit = jacobian_lens.LensFit(
+        identity["fingerprint"], identity["family"], identity["layer_count"], identity["width"],
+        base_fingerprint=identity["base_fingerprint"],
+        adapter_id=identity["adapter_id"],
+        adapter_weights_hash=identity["adapter_weights_hash"],
+        adapter_scale=identity["adapter_scale"],
+        adapter_rank_slice=identity["adapter_rank_slice"],
+        site=identity["site"],
+        estimator_mode=identity["estimator_mode"],
+    )
     if device == "cuda":
         torch.cuda.reset_peak_memory_stats(state.runtime._device)
     seconds = []
     for index, prompt in enumerate(prompts):
         began = time.perf_counter()
         try:
-            jacobians, valid = state.runtime.jacobian_fit_prompt(prompt, args.dim_batch)
+            jacobians, valid = state.runtime.jacobian_fit_prompt(
+                prompt, args.dim_batch, expected_fingerprint=identity["fingerprint"],
+            )
         except ValueError as error:
             fit.skipped += 1
             print(f"prompt {index + 1}/{len(prompts)} skipped: {error}", flush=True)
             continue
-        fit.add(jacobians, valid)
+        fit.add(jacobians, valid, token_ids=prompt)
         seconds.append(time.perf_counter() - began)
         change = "first" if fit.last_change is None else f"{fit.last_change:.2e}"
         print(f"prompt {index + 1}/{len(prompts)}: {len(prompt)} tokens, {seconds[-1]:.1f}s, mean moved {change}", flush=True)
