@@ -25,8 +25,8 @@ model-looking-glass-gpu-check = "looking_glass.app_selftest:main"
 model-looking-glass-jlens = "looking_glass.jlens_cli:main"
 
 [project.optional-dependencies]
-app = ["torch==2.15.0", "transformers==5.22.1", "safetensors>=0.4.3", "numpy>=1.26", "Pillow==13.0.0"]
-transformer = ["transformers==5.22.1"]
+app = ["torch==2.15.0", "transformers==5.25.0", "safetensors>=0.4.3", "numpy>=1.26", "Pillow==13.0.0"]
+transformer = ["transformers==5.25.0"]
 test = ["numpy>=1.26", "pytest>=9.0.3,<10", "Pillow==13.0.0"]
 
 [tool.setuptools.packages.find]

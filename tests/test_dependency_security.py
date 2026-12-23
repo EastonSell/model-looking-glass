@@ -13,7 +13,7 @@ from packaging.version import Version
 
 
 @pytest.mark.parametrize("name,floor", [
-    ("transformers", "5.22.1"), ("Pillow", "13.0.0"), ("setuptools", "84.2.1"), ("pytest", "9.0.3"),
+    ("transformers", "5.25.0"), ("Pillow", "13.0.0"), ("setuptools", "84.2.1"), ("pytest", "9.0.3"),
 ])
 def test_installed_security_baseline(name, floor):
     assert Version(importlib.metadata.version(name)) >= Version(floor)
@@ -30,8 +30,8 @@ def test_active_manifest_excludes_vulnerable_dependency_baselines():
     for extra in ("app", "transformer", "test"):
         requirements = {Requirement(s).name: Requirement(s) for s in manifest["project"]["optional-dependencies"][extra]}
         if "transformers" in requirements:
-            assert "4.57.3" not in requirements["transformers"].specifier
-            assert "5.22.1" in requirements["transformers"].specifier
+            assert "5.22.1" not in requirements["transformers"].specifier
+            assert "5.25.0" in requirements["transformers"].specifier
         if "Pillow" in requirements:
             assert "11.3.0" not in requirements["Pillow"].specifier
             assert "13.0.0" in requirements["Pillow"].specifier
